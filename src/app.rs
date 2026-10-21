@@ -78,6 +78,7 @@ pub(crate) struct App {
     last_update_gap_ms: Option<f64>,
     max_fps: Option<f64>,
     max_animation_dt: Option<f64>,
+    pub(crate) embedded_mode: bool,
     #[cfg(not(target_arch = "wasm32"))]
     frame_pacer: FramePacer,
 }
@@ -544,6 +545,7 @@ impl App {
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| *v > 0.0)
                 .map(|v| v / 1000.0),
+            embedded_mode: false,
             #[cfg(not(target_arch = "wasm32"))]
             frame_pacer: FramePacer::new(),
         };
@@ -710,11 +712,11 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, _ui: &mut egui::Ui, _frame: &mut eframe::Frame) {}
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root_ui.ctx().clone();
+        let ctx = &ctx;
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        if !self.embedded_mode {
             let interactive = ctx.input(|i| {
                 i.pointer.any_down()
                     || i.pointer.delta().length_sq() > 0.0
@@ -1631,7 +1633,7 @@ impl eframe::App for App {
                 let tab_data: Vec<(egui_dock::SurfaceIndex, egui_dock::NodeIndex, usize)> = self
                     .dock_state
                     .iter_all_tabs()
-                    .map(|((s, n), &idx)| (s, n, idx))
+                    .map(|(path, &idx)| (path.surface, path.node, idx))
                     .collect();
                 if let Some(current_pos) = tab_data
                     .iter()
@@ -1639,8 +1641,11 @@ impl eframe::App for App {
                 {
                     let next_pos = (current_pos + 1) % tab_data.len();
                     let (surface, node, next_tab_idx) = tab_data[next_pos];
-                    self.dock_state
-                        .set_active_tab((surface, node, egui_dock::TabIndex(next_pos)));
+                    let _ = self.dock_state.set_active_tab(egui_dock::TabPath::new(
+                        surface,
+                        node,
+                        egui_dock::TabIndex(next_pos),
+                    ));
                     if let Some(tab) = v.tabs.get_mut(next_tab_idx) {
                         tab.settings.auto_zoom_time = 0.0;
                         if let Some(rot) = tab.settings.initial_rotation {
@@ -2598,7 +2603,7 @@ impl eframe::App for App {
                 });
         }
 
-        if self.viewer.show_side_panel {
+        if !self.embedded_mode && self.viewer.show_side_panel {
             #[allow(deprecated)]
             egui::Panel::left("settings_panel")
                 .resizable(true)
@@ -2609,7 +2614,7 @@ impl eframe::App for App {
                         .inner_margin(4.0)
                         .stroke(egui::Stroke::NONE),
                 )
-                .show(ctx, |ui| {
+                .show(root_ui, |ui| {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
@@ -2641,27 +2646,26 @@ impl eframe::App for App {
                             )> = self
                                 .dock_state
                                 .iter_all_tabs()
-                                .map(|((s, n), &idx)| (s, n, idx))
+                                .map(|(path, &idx)| (path.surface, path.node, idx))
                                 .collect();
                             let popup_id = ui.make_persistent_id("tab_dropdown_popup");
                             let button = ui.add(
                                 egui::Button::new(egui::RichText::new(&truncated).small())
                                     .wrap_mode(egui::TextWrapMode::Truncate),
                             );
-                            if button.clicked() {
-                                ui.memory_mut(|m| m.toggle_popup(popup_id));
-                            }
                             if ui.small_button("⏭").on_hover_text("Next tab").clicked() {
                                 // Advance to the next tab in dock order, wrapping around.
                                 let active_pos = tab_data.iter().position(|&(_, _, i)| i == active);
                                 if let Some(pos) = active_pos {
                                     let next_pos = (pos + 1) % tab_data.len().max(1);
                                     if let Some(&(s, n, next_idx)) = tab_data.get(next_pos) {
-                                        self.dock_state.set_active_tab((
-                                            s,
-                                            n,
-                                            egui_dock::TabIndex(next_pos),
-                                        ));
+                                        let _ = self.dock_state.set_active_tab(
+                                            egui_dock::TabPath::new(
+                                                s,
+                                                n,
+                                                egui_dock::TabIndex(next_pos),
+                                            ),
+                                        );
                                         self.viewer.active_tab_idx = next_idx;
                                     }
                                 }
@@ -2677,12 +2681,10 @@ impl eframe::App for App {
                             let mut add_tab = false;
                             let mut presentation_requested: Option<crate::demo::Presentation> =
                                 None;
-                            egui::popup_below_widget(
-                                ui,
-                                popup_id,
-                                &button,
-                                egui::PopupCloseBehavior::CloseOnClickOutside,
-                                |ui| {
+                            egui::Popup::menu(&button)
+                                .id(popup_id)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
                                     ui.set_min_width(200.0);
                                     let row_height = ui.spacing().interact_size.y;
                                     let max_rows = 20.0;
@@ -2737,14 +2739,13 @@ impl eframe::App for App {
                                         for presentation in crate::demo::Presentation::ALL {
                                             if ui.button(presentation.label()).clicked() {
                                                 presentation_requested = Some(*presentation);
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                         }
                                     });
-                                },
-                            );
+                                });
                             if let Some((surface, node, pos, tab_idx)) = selected {
-                                self.dock_state.set_active_tab((
+                                let _ = self.dock_state.set_active_tab(egui_dock::TabPath::new(
                                     surface,
                                     node,
                                     egui_dock::TabIndex(pos),
@@ -2777,11 +2778,12 @@ impl eframe::App for App {
                                     for i in 1..self.viewer.tabs.len() {
                                         self.dock_state.push_to_focused_leaf(i);
                                     }
-                                    self.dock_state.set_active_tab((
-                                        egui_dock::SurfaceIndex::main(),
-                                        egui_dock::NodeIndex::root(),
-                                        egui_dock::TabIndex(new_active),
-                                    ));
+                                    let _ =
+                                        self.dock_state.set_active_tab(egui_dock::TabPath::new(
+                                            egui_dock::SurfaceIndex::main(),
+                                            egui_dock::NodeIndex::root(),
+                                            egui_dock::TabIndex(new_active),
+                                        ));
                                 }
                             }
                             if add_tab {
@@ -2882,12 +2884,12 @@ impl eframe::App for App {
         dock_style.tab_bar.hline_color = egui::Color32::TRANSPARENT;
         dock_style.tab_bar.show_scroll_bar_on_overflow = false;
         let dock = DockArea::new(&mut self.dock_state).style(dock_style);
-        dock.show(ctx, &mut self.viewer);
+        dock.show_inside(root_ui, &mut self.viewer);
         mark_frame!("dock");
 
         #[allow(deprecated)]
-        let editing_text = ctx.wants_keyboard_input();
-        if !self.viewer.command_mode && !editing_text {
+        let editing_text = ctx.egui_wants_keyboard_input();
+        if !self.embedded_mode && !self.viewer.command_mode && !editing_text {
             let (colon, j_key, k_key, space_key, s_key, zoom_in_key, zoom_out_key) =
                 ctx.input(|i| {
                     let mut c = false;
@@ -2948,7 +2950,7 @@ impl eframe::App for App {
                 let tab_data: Vec<(egui_dock::SurfaceIndex, egui_dock::NodeIndex, usize)> = self
                     .dock_state
                     .iter_all_tabs()
-                    .map(|((s, n), &idx)| (s, n, idx))
+                    .map(|(path, &idx)| (path.surface, path.node, idx))
                     .collect();
                 if !tab_data.is_empty() {
                     let active = self.viewer.active_tab_idx;
@@ -2960,7 +2962,7 @@ impl eframe::App for App {
                         };
                         if let Some(next_pos) = next_pos {
                             if let Some(&(s, n, next_idx)) = tab_data.get(next_pos) {
-                                self.dock_state.set_active_tab((
+                                let _ = self.dock_state.set_active_tab(egui_dock::TabPath::new(
                                     s,
                                     n,
                                     egui_dock::TabIndex(next_pos),
@@ -2973,7 +2975,7 @@ impl eframe::App for App {
             }
         }
 
-        if self.viewer.command_mode {
+        if !self.embedded_mode && self.viewer.command_mode {
             egui::Area::new(egui::Id::new("vim_cmdbar"))
                 .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -8.0))
                 .order(egui::Order::Tooltip)
@@ -3030,7 +3032,10 @@ impl eframe::App for App {
             .tabs
             .iter()
             .any(|tab| tab.slides.is_some() || tab.presentation_slide_number.is_some());
-        if !self.viewer.show_side_panel && (ui_visible || presentation_loaded) {
+        if !self.embedded_mode
+            && !self.viewer.show_side_panel
+            && (ui_visible || presentation_loaded)
+        {
             egui::Area::new(egui::Id::new("settings_btn"))
                 .fixed_pos(egui::pos2(4.0, 4.0))
                 .order(egui::Order::Foreground)
@@ -3328,5 +3333,4 @@ impl eframe::App for App {
         self.first_frame = false;
     }
 
-    fn on_exit(&mut self) {}
 }

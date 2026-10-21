@@ -118,9 +118,7 @@ pub struct GpuResources {
     pub _target_format: wgpu::TextureFormat,
 
     pub sun_ub: wgpu::Buffer,
-    pub planet_bg_queue: Vec<PlanetBindGroupSlot>,
-    pub planet_bg_prepare_idx: usize,
-    pub planet_bg_paint_idx: std::sync::atomic::AtomicUsize,
+    pub planet_bind_groups: HashMap<egui::Id, PlanetBindGroupSlot>,
     pub heatmap_bg_queue: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     pub heatmap_bg_paint_idx: std::sync::atomic::AtomicUsize,
     pub map_bg_queue: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
@@ -677,9 +675,7 @@ impl GpuResources {
             _dummy_view_rgba: dummy_view_rgba,
             _target_format: format,
             sun_ub,
-            planet_bg_queue: Vec::new(),
-            planet_bg_prepare_idx: 0,
-            planet_bg_paint_idx: std::sync::atomic::AtomicUsize::new(0),
+            planet_bind_groups: HashMap::new(),
             heatmap_bg_queue: Vec::new(),
             heatmap_bg_paint_idx: std::sync::atomic::AtomicUsize::new(0),
             map_bg_queue: Vec::new(),
@@ -1178,7 +1174,9 @@ impl GpuResources {
         let mut results = Vec::with_capacity(items.len());
         for item in &items {
             let slice = item.readback.slice(..);
-            let data = slice.get_mapped_range();
+            let data = slice
+                .get_mapped_range()
+                .expect("render readback should be mapped");
             let fs = item.fbo_size as usize;
             let mut pixels = Vec::with_capacity(fs * fs);
             for y in 0..fs {
@@ -1257,8 +1255,8 @@ fn create_pipeline(
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &[bgl],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(bgl)],
+        immediate_size: 0,
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -1286,7 +1284,7 @@ fn create_pipeline(
             })],
             compilation_options: Default::default(),
         }),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     })
 }
@@ -1300,8 +1298,8 @@ fn create_compute_pipeline(
 ) -> wgpu::ComputePipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &[bgl],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(bgl)],
+        immediate_size: 0,
     });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
@@ -1322,6 +1320,7 @@ pub fn mat3_to_padded_cols(m: &Matrix3<f64>) -> [[f32; 4]; 3] {
 }
 
 pub struct PlanetPaintCallback {
+    pub view_id: egui::Id,
     pub uniforms: PlanetUniforms,
     pub texture_key: (CelestialBody, Skin, TextureResolution),
     pub show_milky_way: bool,
@@ -1330,12 +1329,14 @@ pub struct PlanetPaintCallback {
 
 impl PlanetPaintCallback {
     pub fn new(
+        view_id: egui::Id,
         uniforms: PlanetUniforms,
         texture_key: (CelestialBody, Skin, TextureResolution),
         show_milky_way: bool,
         has_detail: bool,
     ) -> Self {
         Self {
+            view_id,
             uniforms,
             texture_key,
             show_milky_way,
@@ -1355,26 +1356,20 @@ impl CallbackTrait for PlanetPaintCallback {
     ) -> Vec<wgpu::CommandBuffer> {
         let start = web_time::Instant::now();
         let gpu = res.get_mut::<GpuResources>().unwrap();
-        let paint_idx = gpu
-            .planet_bg_paint_idx
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if paint_idx >= gpu.planet_bg_queue.len() {
-            gpu.planet_bg_prepare_idx = 0;
-            gpu.planet_bg_paint_idx
-                .store(0, std::sync::atomic::Ordering::Relaxed);
-        }
-        let slot_idx = gpu.planet_bg_prepare_idx;
-        gpu.planet_bg_prepare_idx += 1;
-
-        let slot_matches = gpu.planet_bg_queue.get(slot_idx).is_some_and(|slot| {
-            slot.texture_key == self.texture_key
-                && slot.show_milky_way == self.show_milky_way
-                && slot.has_detail == self.has_detail
-                && slot.texture_gen == gpu.texture_gen
-        });
+        // A clipped callback can be prepared without being painted. Identify
+        // each view directly so skipped paints cannot select stale uniforms.
+        let slot_matches = gpu
+            .planet_bind_groups
+            .get(&self.view_id)
+            .is_some_and(|slot| {
+                slot.texture_key == self.texture_key
+                    && slot.show_milky_way == self.show_milky_way
+                    && slot.has_detail == self.has_detail
+                    && slot.texture_gen == gpu.texture_gen
+            });
 
         if slot_matches {
-            let slot = &gpu.planet_bg_queue[slot_idx];
+            let slot = &gpu.planet_bind_groups[&self.view_id];
             queue.write_buffer(&slot.ub, 0, bytemuck::bytes_of(&self.uniforms));
         } else {
             let ub = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1447,11 +1442,7 @@ impl CallbackTrait for PlanetPaintCallback {
                 has_detail: self.has_detail,
                 texture_gen: gpu.texture_gen,
             };
-            if slot_idx < gpu.planet_bg_queue.len() {
-                gpu.planet_bg_queue[slot_idx] = slot;
-            } else {
-                gpu.planet_bg_queue.push(slot);
-            }
+            gpu.planet_bind_groups.insert(self.view_id, slot);
         }
         profile_render_section("planet.prepare", start);
         Vec::new()
@@ -1465,15 +1456,156 @@ impl CallbackTrait for PlanetPaintCallback {
     ) {
         let start = web_time::Instant::now();
         let gpu = res.get::<GpuResources>().unwrap();
-        let idx = gpu
-            .planet_bg_paint_idx
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(slot) = gpu.planet_bg_queue.get(idx) {
+        if let Some(slot) = gpu.planet_bind_groups.get(&self.view_id) {
             render_pass.set_pipeline(&gpu.planet_pipeline);
             render_pass.set_bind_group(0, &slot.bg, &[]);
             render_pass.draw(0..4, 0..1);
         }
         profile_render_section("planet.paint", start);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use bytemuck::Zeroable;
+
+    #[test]
+    #[ignore = "Requires a native GPU"]
+    fn clipped_planet_callback_does_not_delay_the_visible_view() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut resources = CallbackResources::default();
+        resources.insert(GpuResources::new(&device, &queue, format));
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("planet_sync_test"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("planet_sync_readback"),
+            size: 256 * 8,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let screen = ScreenDescriptor {
+            size_in_pixels: [8, 8],
+            pixels_per_point: 1.0,
+        };
+        let callback = |id: &str, color: [f32; 3]| {
+            let mut uniforms = PlanetUniforms::zeroed();
+            uniforms.bg_aspect = [color[0], color[1], color[2], 1.0];
+            uniforms.uv_etc = [1.0, 1.0, 0.0, 0.0];
+            PlanetPaintCallback::new(
+                egui::Id::new(id),
+                uniforms,
+                (
+                    CelestialBody::Earth,
+                    Skin::Default,
+                    TextureResolution::R2048,
+                ),
+                false,
+                false,
+            )
+        };
+        for color in [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]] {
+            let clipped = callback("clipped", [1.0, 0.0, 0.0]);
+            let visible = callback("visible", color);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            clipped.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
+            visible.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
+            {
+                let mut pass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("planet_sync_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        ..Default::default()
+                    })
+                    .forget_lifetime();
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(8.0, 8.0));
+                visible.paint(
+                    egui::PaintCallbackInfo {
+                        viewport: rect,
+                        clip_rect: rect,
+                        pixels_per_point: 1.0,
+                        screen_size_px: [8, 8],
+                    },
+                    &mut pass,
+                    &resources,
+                );
+            }
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: None,
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            let slice = readback.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
+            let data = slice.get_mapped_range().unwrap();
+            assert_eq!(
+                &data[..4],
+                &[
+                    (color[0] * 255.0) as u8,
+                    (color[1] * 255.0) as u8,
+                    (color[2] * 255.0) as u8,
+                    255
+                ]
+            );
+            drop(data);
+            readback.unmap();
+        }
+        assert_eq!(
+            resources
+                .get::<GpuResources>()
+                .unwrap()
+                .planet_bind_groups
+                .len(),
+            2
+        );
     }
 }
 

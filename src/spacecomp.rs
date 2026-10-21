@@ -135,9 +135,7 @@ fn lapjv_assignment(cost: &[Vec<usize>]) -> Vec<(usize, usize)> {
 }
 
 pub fn compute_spacecomp_job(
-    aoi_lat: f64,
-    aoi_lon: f64,
-    aoi_radius_km: f64,
+    aoi: &crate::config::AreaOfInterest,
     gs_lat: f64,
     gs_lon: f64,
     gs_radius_km: f64,
@@ -151,6 +149,7 @@ pub fn compute_spacecomp_job(
 ) -> Option<SpaceCompResult> {
     let num_planes = constellation.num_planes;
     let sats_per_plane = constellation.sats_per_plane();
+    let (aoi_lat, aoi_lon) = (aoi.lat, aoi.lon);
 
     let haversine_dist = |sat: &SatelliteState, center_lat: f64, center_lon: f64| -> f64 {
         let center_lat_rad = center_lat.to_radians();
@@ -164,14 +163,13 @@ pub fn compute_spacecomp_job(
         2.0 * a.sqrt().asin()
     };
 
-    let aoi_max_angular = aoi_radius_km / planet_radius;
     let gs_max_angular = gs_radius_km / planet_radius;
 
     let try_ascending = |asc_filter: bool| -> Option<SpaceCompResult> {
         let mut collector_candidates: Vec<((usize, usize), f64)> = positions
             .iter()
             .filter(|s| s.ascending == asc_filter)
-            .filter(|s| haversine_dist(s, aoi_lat, aoi_lon) <= aoi_max_angular)
+            .filter(|s| aoi.contains(s.lat, s.lon - body_rot_angle.to_degrees(), planet_radius))
             .map(|s| ((s.plane, s.sat_index), haversine_dist(s, aoi_lat, aoi_lon)))
             .collect();
 
@@ -361,10 +359,65 @@ pub fn compute_spacecomp_job(
     try_ascending(true).or_else(|| try_ascending(false))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::celestial::CelestialBody;
+    use crate::config::{AoiShape, ConstellationConfig, SpaceCompReducerPlacement};
+
+    #[test]
+    fn both_spacecomp_engines_reject_collectors_outside_the_polygon() {
+        let body = CelestialBody::Earth;
+        let constellation = ConstellationConfig::new(0).constellation(
+            body.radius_km(),
+            body.mu(),
+            body.j2(),
+            body.equatorial_radius_km(),
+        );
+        let positions = constellation.satellite_positions(0.0);
+        let body_angle: f64 = 0.4;
+        let mut area = crate::aoi::AoiGenerator::default().generate(1).remove(0);
+        area.lat = 0.5;
+        area.lon = -body_angle.to_degrees();
+        area.radius_km = 200.0;
+        let compute = |area: &crate::config::AreaOfInterest| {
+            (
+                compute_spacecomp_job(
+                    area,
+                    0.0,
+                    area.lon,
+                    200.0,
+                    &positions,
+                    &constellation,
+                    false,
+                    body.radius_km(),
+                    body_angle,
+                    1,
+                    SpaceCompReducerPlacement::NearMappers,
+                ),
+                compute_spacecomp_job_graph(
+                    area,
+                    0.0,
+                    area.lon,
+                    200.0,
+                    &positions,
+                    body.radius_km(),
+                    body_angle,
+                    1,
+                    SpaceCompReducerPlacement::NearMappers,
+                ),
+            )
+        };
+        let (walker, graph) = compute(&area);
+        assert!(walker.is_some() && graph.is_some());
+        area.shape = AoiShape::Polygon(vec![[-0.9, -0.1], [0.9, -0.1], [0.9, 0.1], [-0.9, 0.1]]);
+        let (walker, graph) = compute(&area);
+        assert!(walker.is_none() && graph.is_none());
+    }
+}
+
 pub fn compute_spacecomp_job_graph(
-    aoi_lat: f64,
-    aoi_lon: f64,
-    aoi_radius_km: f64,
+    aoi: &crate::config::AreaOfInterest,
     gs_lat: f64,
     gs_lon: f64,
     gs_radius_km: f64,
@@ -375,6 +428,7 @@ pub fn compute_spacecomp_job_graph(
     reducer_placement: crate::config::SpaceCompReducerPlacement,
 ) -> Option<SpaceCompResult> {
     let adj = build_bidirectional_adj(positions);
+    let (aoi_lat, aoi_lon) = (aoi.lat, aoi.lon);
 
     let haversine_dist = |sat: &SatelliteState, center_lat: f64, center_lon: f64| -> f64 {
         let center_lat_rad = center_lat.to_radians();
@@ -388,7 +442,6 @@ pub fn compute_spacecomp_job_graph(
         2.0 * a.sqrt().asin()
     };
 
-    let aoi_max_angular = aoi_radius_km / planet_radius;
     let gs_max_angular = gs_radius_km / planet_radius;
 
     let try_ascending = |asc_filter: bool| -> Option<SpaceCompResult> {
@@ -396,7 +449,9 @@ pub fn compute_spacecomp_job_graph(
             .iter()
             .enumerate()
             .filter(|(_, s)| s.ascending == asc_filter)
-            .filter(|(_, s)| haversine_dist(s, aoi_lat, aoi_lon) <= aoi_max_angular)
+            .filter(|(_, s)| {
+                aoi.contains(s.lat, s.lon - body_rot_angle.to_degrees(), planet_radius)
+            })
             .map(|(i, s)| (i, haversine_dist(s, aoi_lat, aoi_lon)))
             .collect();
 

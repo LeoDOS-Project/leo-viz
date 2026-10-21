@@ -1,5 +1,5 @@
 use crate::celestial::CelestialBody;
-use crate::config::{ConstellationConfig, PassInfo};
+use crate::config::{AreaOfInterest, ConstellationConfig, PassInfo};
 use crate::time::{body_rotation_angle, greenwich_mean_sidereal_time};
 use crate::walker::WalkerConstellation;
 use chrono::{DateTime, Utc};
@@ -50,7 +50,14 @@ fn sat_in_range(
     max_angular_dist: f64,
     body: CelestialBody,
     start_timestamp: DateTime<Utc>,
+    area: Option<&AreaOfInterest>,
 ) -> bool {
+    if let Some(area) = area {
+        let sim_time = start_timestamp + chrono::Duration::milliseconds((t * 1000.0) as i64);
+        let body_rot = body_rotation_angle(body, t, greenwich_mean_sidereal_time(sim_time));
+        let (lat, lon, _) = wc.single_satellite_lat_lon(plane, sat_index, t);
+        return area.contains(lat, lon - body_rot.to_degrees(), body.radius_km());
+    }
     sat_angular_dist(
         wc,
         plane,
@@ -74,6 +81,7 @@ fn bisect_exit(
     max_angular_dist: f64,
     body: CelestialBody,
     start_timestamp: DateTime<Utc>,
+    area: Option<&AreaOfInterest>,
 ) -> f64 {
     let mut lo = t_in;
     let mut hi = t_out;
@@ -89,6 +97,7 @@ fn bisect_exit(
             max_angular_dist,
             body,
             start_timestamp,
+            area,
         ) {
             lo = mid;
         } else {
@@ -109,6 +118,7 @@ fn bisect_entry(
     max_angular_dist: f64,
     body: CelestialBody,
     start_timestamp: DateTime<Utc>,
+    area: Option<&AreaOfInterest>,
 ) -> f64 {
     let mut lo = t_out;
     let mut hi = t_in;
@@ -124,6 +134,7 @@ fn bisect_entry(
             max_angular_dist,
             body,
             start_timestamp,
+            area,
         ) {
             hi = mid;
         } else {
@@ -209,6 +220,7 @@ fn find_pass_around(
     start_timestamp: DateTime<Utc>,
     t_min: f64,
     t_max: f64,
+    area: Option<&AreaOfInterest>,
 ) -> Option<(f64, f64)> {
     let scan_step = 2.0;
     let scan_half = 600.0;
@@ -231,6 +243,7 @@ fn find_pass_around(
             max_angular_dist,
             body,
             start_timestamp,
+            area,
         );
         if ir && !in_pass {
             in_pass = true;
@@ -248,6 +261,7 @@ fn find_pass_around(
                     max_angular_dist,
                     body,
                     start_timestamp,
+                    area,
                 )
             };
         } else if !ir && in_pass {
@@ -262,6 +276,7 @@ fn find_pass_around(
                 max_angular_dist,
                 body,
                 start_timestamp,
+                area,
             );
             result = Some((aos, los));
             in_pass = false;
@@ -286,6 +301,7 @@ pub(crate) fn compute_passes(
     prediction_window_sec: f64,
     body: CelestialBody,
     start_timestamp: DateTime<Utc>,
+    area: Option<&AreaOfInterest>,
 ) -> Vec<PassInfo> {
     let planet_radius = body.radius_km();
     let planet_mu = body.mu();
@@ -374,6 +390,7 @@ pub(crate) fn compute_passes(
                         start_timestamp,
                         current_time,
                         t_end,
+                        area,
                     ) {
                         let (lat, _, _) = wc.single_satellite_lat_lon(plane, sat_idx, aos);
                         let sin_ratio = lat.to_radians().sin() / inc.sin();
@@ -430,4 +447,50 @@ pub(crate) fn compute_passes(
     let mut seen = std::collections::HashSet::new();
     passes.retain(|p| seen.insert((p.constellation_idx, p.sat_plane, p.sat_index)));
     passes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AoiShape;
+
+    #[test]
+    fn pass_range_checks_use_the_polygon_in_the_body_fixed_frame() {
+        let body = CelestialBody::Earth;
+        let constellation = ConstellationConfig::new(0).constellation(
+            body.radius_km(),
+            body.mu(),
+            body.j2(),
+            body.equatorial_radius_km(),
+        );
+        let timestamp = DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let rotation = body_rotation_angle(body, 0.0, greenwich_mean_sidereal_time(timestamp));
+        let (lat, lon, _) = constellation.single_satellite_lat_lon(0, 0, 0.0);
+        let mut area = crate::aoi::AoiGenerator::default().generate(1).remove(0);
+        area.lat = lat + 0.5;
+        area.lon = lon - rotation.to_degrees();
+        area.radius_km = 200.0;
+        let in_range = |area: &AreaOfInterest, filter: bool| {
+            sat_in_range(
+                &constellation,
+                0,
+                0,
+                0.0,
+                area.lat,
+                area.lon,
+                area.radius_km / body.radius_km(),
+                body,
+                timestamp,
+                filter.then_some(area),
+            )
+        };
+        assert!(in_range(&area, true));
+        area.shape = AoiShape::Polygon(vec![[-0.9, -0.1], [0.9, -0.1], [0.9, 0.1], [-0.9, 0.1]]);
+        assert!(in_range(&area, false));
+        assert!(!in_range(&area, true));
+        area.lat = lat;
+        assert!(in_range(&area, true));
+    }
 }

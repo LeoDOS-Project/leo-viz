@@ -1165,6 +1165,9 @@ pub struct Draw3dInput<'a> {
     pub physics_colors: &'a HashMap<(usize, usize), egui::Color32>,
     pub physics_info: &'a HashMap<(usize, usize), (f64, f64, bool)>,
     pub ground_tracks: &'a [Vec<(f64, f64)>],
+    pub pushbrooms: &'a [(&'a crate::pushbroom::Pushbroom, usize, usize)],
+    pub show_aoi_labels: bool,
+    pub aoi_color_override: Option<egui::Color32>,
     pub flash_intensities: &'a [HashMap<u32, f32>],
 }
 
@@ -1222,6 +1225,9 @@ pub fn draw_3d_view(
         physics_colors,
         physics_info,
         ground_tracks,
+        pushbrooms,
+        show_aoi_labels,
+        aoi_color_override,
         flash_intensities,
     } = input;
     let Draw3dState {
@@ -1391,7 +1397,7 @@ pub fn draw_3d_view(
 
         let callback = egui_wgpu::Callback::new_paint_callback(
             rect,
-            PlanetPaintCallback::new(uniforms, key, show_stars, has_detail),
+            PlanetPaintCallback::new(ui.make_persistent_id((id, "planet")), uniforms, key, show_stars, has_detail),
         );
         ui.painter().add(callback);
 
@@ -1512,6 +1518,7 @@ pub fn draw_3d_view(
     let mut device_cluster_labels: Vec<([f64; 2], usize, egui::Color32)> = Vec::new();
     let mut spacecomp_role_labels: Vec<([f64; 2], &'static str, egui::Color32)> = Vec::new();
     let mut path_info_labels: Vec<([f64; 2], String)> = Vec::new();
+    let mut pushbroom_colors = HashMap::new();
     let mut hover_isl_segments: Vec<(
         [f64; 2],
         [f64; 2],
@@ -2841,19 +2848,12 @@ pub fn draw_3d_view(
         for (aoi_idx, aoi) in areas_of_interest.iter().enumerate() {
             let lat = aoi.lat.to_radians();
             let lon = (-aoi.lon).to_radians();
-            let angular_radius = aoi.radius_km / planet_radius;
+            let color = aoi_color_override.unwrap_or(aoi.color);
 
-            let aoi_pts: Vec<([f64; 2], bool)> = (0..=32)
-                .map(|i| {
-                    let angle = 2.0 * PI * i as f64 / 32.0;
-                    let clat = (lat.sin() * angular_radius.cos()
-                        + lat.cos() * angular_radius.sin() * angle.cos())
-                    .asin();
-                    let clon = lon
-                        + (angular_radius.sin() * angle.sin()).atan2(
-                            lat.cos() * angular_radius.cos()
-                                - lat.sin() * angular_radius.sin() * angle.cos(),
-                        );
+            let aoi_pts: Vec<([f64; 2], bool)> = aoi.boundary_lat_lon(planet_radius)
+                .into_iter().map(|(lat, lon)| {
+                    let clat = lat.to_radians();
+                    let clon = (-lon).to_radians();
 
                     let x = planet_radius * clat.cos() * clon.cos();
                     let y = planet_radius * clat.sin();
@@ -2867,16 +2867,10 @@ pub fn draw_3d_view(
             let all_visible = aoi_pts.iter().all(|(_, vis)| *vis);
             if all_visible {
                 let pts: Vec<[f64; 2]> = aoi_pts.iter().map(|(p, _)| *p).collect();
-                let fill = egui::Color32::from_rgba_unmultiplied(
-                    aoi.color.r(),
-                    aoi.color.g(),
-                    aoi.color.b(),
-                    aoi.color.a(),
-                );
                 plot_ui.polygon(
                     Polygon::new("", PlotPoints::new(pts))
-                        .fill_color(fill)
-                        .stroke(egui::Stroke::new(2.0, aoi.color)),
+                        .fill_color(color)
+                        .stroke(egui::Stroke::new(2.0, color)),
                 );
             } else {
                 let mut segment: Vec<[f64; 2]> = Vec::new();
@@ -2886,7 +2880,7 @@ pub fn draw_3d_view(
                     } else if !segment.is_empty() {
                         plot_ui.line(
                             Line::new("", PlotPoints::new(std::mem::take(&mut segment)))
-                                .color(aoi.color)
+                                .color(color)
                                 .width(2.0),
                         );
                     }
@@ -2894,7 +2888,7 @@ pub fn draw_3d_view(
                 if !segment.is_empty() {
                     plot_ui.line(
                         Line::new("", PlotPoints::new(segment))
-                            .color(aoi.color)
+                            .color(color)
                             .width(2.0),
                     );
                 }
@@ -2904,8 +2898,8 @@ pub fn draw_3d_view(
             let cy = planet_radius * lat.sin();
             let cz = planet_radius * lat.cos() * lon.sin();
             let (crx, cry, crz) = rotate_point_matrix(cx, cy, cz, &surface_rotation);
-            if !hide_behind_earth || crz >= 0.0 {
-                surface_labels.push(([crx, cry], aoi.name.clone(), aoi.color, false, aoi_idx));
+            if show_aoi_labels && (!hide_behind_earth || crz >= 0.0) {
+                surface_labels.push(([crx, cry], aoi.name.clone(), color, false, aoi_idx));
             }
         }
 
@@ -3609,7 +3603,8 @@ pub fn draw_3d_view(
                             let find_nearest_sat = |center_lat: f64,
                                                     center_lon: f64,
                                                     radius_km: f64,
-                                                    ascending_filter: Option<bool>|
+                                                    ascending_filter: Option<bool>,
+                                                    area: Option<&AreaOfInterest>|
                              -> Option<(
                                 usize,
                                 &WalkerConstellation,
@@ -3658,7 +3653,10 @@ pub fn draw_3d_view(
                                             }
                                         }
                                         let dist = haversine_dist(sat);
-                                        if dist <= max_angular_dist
+                                        let inside = area.map_or(dist <= max_angular_dist, |area| {
+                                            area.contains(sat.lat, sat.lon - body_rot_angle.to_degrees(), planet_radius)
+                                        });
+                                        if inside
                                             && (best.is_none() || dist < best.as_ref().unwrap().5)
                                         {
                                             best =
@@ -3673,15 +3671,15 @@ pub fn draw_3d_view(
                             };
 
                             let aoi_asc =
-                                find_nearest_sat(aoi.lat, aoi.lon, aoi.radius_km, Some(true));
-                            let gs_asc = find_nearest_sat(gs.lat, gs.lon, gs.radius_km, Some(true));
+                                find_nearest_sat(aoi.lat, aoi.lon, aoi.radius_km, Some(true), Some(aoi));
+                            let gs_asc = find_nearest_sat(gs.lat, gs.lon, gs.radius_km, Some(true), None);
                             let (aoi_result, gs_result) = if aoi_asc.is_some() && gs_asc.is_some() {
                                 (aoi_asc, gs_asc)
                             } else {
                                 let aoi_desc =
-                                    find_nearest_sat(aoi.lat, aoi.lon, aoi.radius_km, Some(false));
+                                    find_nearest_sat(aoi.lat, aoi.lon, aoi.radius_km, Some(false), Some(aoi));
                                 let gs_desc =
-                                    find_nearest_sat(gs.lat, gs.lon, gs.radius_km, Some(false));
+                                    find_nearest_sat(gs.lat, gs.lon, gs.radius_km, Some(false), None);
                                 (aoi_desc, gs_desc)
                             };
 
@@ -3800,9 +3798,7 @@ pub fn draw_3d_view(
                                 let is_star = cons.walker_type == WalkerType::Star;
                                 let job = if is_tle {
                                     crate::spacecomp::compute_spacecomp_job_graph(
-                                        aoi.lat,
-                                        aoi.lon,
-                                        aoi.radius_km,
+                                        aoi,
                                         gs.lat,
                                         gs.lon,
                                         gs.radius_km,
@@ -3814,9 +3810,7 @@ pub fn draw_3d_view(
                                     )
                                 } else {
                                     crate::spacecomp::compute_spacecomp_job(
-                                        aoi.lat,
-                                        aoi.lon,
-                                        aoi.radius_km,
+                                        aoi,
                                         gs.lat,
                                         gs.lon,
                                         gs.radius_km,
@@ -4633,6 +4627,9 @@ pub fn draw_3d_view(
                         color
                     };
                     let active_sat_radius = active_sat_radius * (1.0 + intensity * 1.2);
+                    if !pushbrooms.is_empty() {
+                        pushbroom_colors.insert((*orig_idx, sat.plane, sat.sat_index), color);
+                    }
 
                     let (rx, ry, rz) =
                         rotate_point_matrix(sat.x, sat.y, sat.z, &satellite_rotation);
@@ -4785,6 +4782,15 @@ pub fn draw_3d_view(
             }
         }
     });
+
+    let surface_rotation = if earth_fixed_camera { rotation } else { rotation * *body_rotation };
+    for (swath, original_idx, color_offset) in pushbrooms {
+        swath.draw_globe(ui.painter(), &response.transform, &surface_rotation, planet_radius, |(plane, sat)| {
+            pushbroom_colors.get(&(*original_idx, plane, sat)).copied().unwrap_or_else(|| {
+                plane_color(if single_color { *color_offset } else { plane + color_offset })
+            })
+        });
+    }
 
     if !conjunction_heatmap.is_empty() {
         let earth_r_sq = (planet_radius * EARTH_VISUAL_SCALE).powi(2);
@@ -6101,6 +6107,7 @@ pub fn draw_map_view(
     id: &str,
     constellations: &[DrawConstellationData],
     proj: &dyn crate::projection::Projection,
+    pushbrooms: &[(&crate::pushbroom::Pushbroom, usize, usize)],
     width: f32,
     height: f32,
     sat_radius: f32,
@@ -6159,7 +6166,7 @@ pub fn draw_map_view(
         .show_background(!use_gpu);
 
     let mut crosshair_tooltip: Option<(egui::Pos2, f64, f64)> = None;
-    plot.show(ui, |plot_ui| {
+    let response = plot.show(ui, |plot_ui| {
         let pb = plot_ui.plot_bounds();
         *shared_bounds.lock() = [pb.min()[0], pb.max()[0], pb.min()[1], pb.max()[1]];
 
@@ -6500,6 +6507,12 @@ pub fn draw_map_view(
             }
         }
     });
+
+    for (swath, _, color_offset) in pushbrooms {
+        swath.draw_map(ui.painter(), &response.transform, proj, planet_radius, |(plane, _)| {
+            plane_color(if single_color { *color_offset } else { plane + color_offset })
+        });
+    }
 
     if let Some((screen_pos, lat, lon)) = crosshair_tooltip {
         let text = format!("{:.1}° {:.1}°", lat, lon);

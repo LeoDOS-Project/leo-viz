@@ -12,12 +12,29 @@ A satellite constellation visualization tool built with Rust and egui.
 - Ground track visualization
 - Inter-satellite link routing visualization
 - Coverage analysis
+- Fading pushbroom imaging swaths, with duration and width under Display > Constellations
+- GDP- and forest-weighted AOIs with circular or randomized polygon shapes, imported from Ground
 
 ## Building
 
 ```bash
 cargo build --release
 ```
+
+Pushbroom durations use simulation seconds. In Ground, expand "GDP AOI" or
+"Forest AOI" to set the count, radius range, random seed, and "Randomize shapes".
+Imports default to 1,000 circles, with a limit of 50,000 per group. Randomized
+shapes are convex polygons with varied vertex counts, proportions, and orientation.
+Regenerating replaces only that dataset's group, preserving the other group
+and manually added AOIs. Routing, SpaceCoMP, and pass predictions use the shape
+boundaries. "Show AOI labels" toggles labels independently of the areas.
+"Same color" and its swatch override all AOI colors immediately; disabling it
+restores their individual colors.
+
+Both datasets work offline on Earth: GDP uses a 2024 total-GDP grid, and forests
+use a 2023 MODIS forest-cover grid. Forest AOIs are synthetic monitoring regions,
+not mapped forest boundaries or active-fire detections. Dataset attribution and
+regeneration instructions are in [assets/data/README.md](assets/data/README.md).
 
 ## TODO
 

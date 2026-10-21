@@ -1,6 +1,7 @@
 //! Entry point and module declarations for the LEO satellite constellation visualizer.
 
 mod aep8;
+mod aoi;
 mod app;
 #[cfg(not(target_arch = "wasm32"))]
 mod bridge;
@@ -20,6 +21,7 @@ mod math;
 mod pass;
 mod physics;
 mod projection;
+mod pushbroom;
 mod radiation;
 mod renderer;
 mod settings;
@@ -58,15 +60,12 @@ fn main() -> eframe::Result<()> {
         .or(Some(2));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1600.0, 1000.0]),
-        vsync: matches!(
-            present_mode,
-            egui_wgpu::wgpu::PresentMode::AutoVsync
-                | egui_wgpu::wgpu::PresentMode::Fifo
-                | egui_wgpu::wgpu::PresentMode::FifoRelaxed
-        ),
+        renderer: eframe::Renderer::Wgpu,
         wgpu_options: egui_wgpu::WgpuConfiguration {
-            present_mode,
-            desired_maximum_frame_latency: frame_latency,
+            surface: egui_wgpu::SurfaceConfig {
+                present_mode,
+                desired_maximum_frame_latency: frame_latency,
+            },
             ..Default::default()
         },
         ..Default::default()

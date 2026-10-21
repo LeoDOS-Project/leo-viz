@@ -1276,6 +1276,8 @@ fn spacecomp_demo_tab(name: String, title: String, time: f64) -> TabConfig {
     });
     planet.areas_of_interest.push(AreaOfInterest {
         name: "Area of Interest".to_string(),
+        source: crate::config::AoiSource::Manual,
+        shape: crate::config::AoiShape::Circle,
         lat: 0.339,
         lon: 19.319,
         radius_km: 500.0,
@@ -1442,6 +1444,30 @@ fn spacecomp_slides_tab(v: &mut ViewerState, deck: crate::slides::SlideDeck, nam
     v.tabs.push(tab);
 }
 
+pub(crate) fn embedded_spacecomp_tabs(v: &mut ViewerState) {
+    inclination_demo(v);
+    apply_embedded_presentation_tab(v, 35);
+    walker_demo(v);
+    apply_embedded_presentation_tab(v, 36);
+    isl_demo(v);
+    apply_embedded_presentation_tab(v, 39);
+    torus_demo(v);
+    apply_embedded_presentation_tab(v, 40);
+    routing_demo(v);
+    apply_embedded_presentation_tab(v, 41);
+    spacecomp_demo(v);
+    apply_embedded_presentation_tab(v, 42);
+}
+
+fn apply_embedded_presentation_tab(v: &mut ViewerState, original_slide_number: usize) {
+    if let Some(tab) = v.tabs.last_mut() {
+        tab.title.clear();
+        tab.description.clear();
+        tab.presentation_slide_number = None;
+        apply_spacecomp_presentation_labels(tab, original_slide_number);
+    }
+}
+
 impl App {
     pub(crate) fn setup_demo(&mut self) {
         self.viewer.texture_resolution = TextureResolution::R2048;
@@ -1521,7 +1547,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn setup_tabs<F: FnOnce(&mut ViewerState)>(&mut self, build: F) {
+    pub(crate) fn setup_tabs<F: FnOnce(&mut ViewerState)>(&mut self, build: F) {
         let v = &mut self.viewer;
 
         let mut tle_cache: std::collections::HashMap<TlePreset, Vec<crate::tle::TleSatellite>> =
@@ -1553,7 +1579,7 @@ impl App {
         for i in 1..v.tabs.len() {
             self.dock_state.push_to_focused_leaf(i);
         }
-        self.dock_state.set_active_tab((
+        let _ = self.dock_state.set_active_tab(egui_dock::TabPath::new(
             egui_dock::SurfaceIndex::main(),
             egui_dock::NodeIndex::root(),
             egui_dock::TabIndex(0),

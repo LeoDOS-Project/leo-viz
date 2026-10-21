@@ -457,6 +457,22 @@ impl ViewerState {
             ui.indent("constellation_opts", |ui| {
                 ui.add_enabled(on, egui::Checkbox::new(&mut s.show_orbits, "Show orbits"))
                     .on_hover_text("Draw orbital paths for each satellite");
+                ui.add_enabled(on, egui::Checkbox::new(&mut s.show_pushbrooms, "Show pushbrooms"));
+                ui.indent("pushbroom_opts", |ui| {
+                    ui.add_enabled_ui(on && s.show_pushbrooms, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Duration:");
+                            ui.add(egui::DragValue::new(&mut s.pushbroom_duration_s)
+                                .range(1.0..=3600.0).speed(1.0).suffix(" s"))
+                                .on_hover_text("Simulation seconds before the swath fades away");
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Swath:");
+                            ui.add(egui::DragValue::new(&mut s.pushbroom_width_km)
+                                .range(1.0..=2000.0).speed(1.0).suffix(" km"));
+                        });
+                    });
+                });
                 ui.add_enabled(on, egui::Checkbox::new(&mut s.show_coverage, "Show coverage"))
                     .on_hover_text("Display ground coverage cones");
                 ui.indent("coverage_opts", |ui| {

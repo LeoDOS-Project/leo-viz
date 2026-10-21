@@ -35,7 +35,7 @@ use crate::walker::{SatelliteState, WalkerConstellation, WalkerType};
 use chrono::{DateTime, Utc};
 use eframe::egui;
 use egui_dock::tab_viewer::OnCloseResponse;
-use egui_dock::{NodeIndex, SurfaceIndex, TabViewer};
+use egui_dock::{NodePath, TabViewer};
 use nalgebra::{Matrix3, Vector3};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
@@ -384,6 +384,10 @@ pub(crate) struct ViewerState {
 impl TabViewer for ViewerState {
     type Tab = usize;
 
+    fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+        egui::Id::new(*tab)
+    }
+
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         self.tabs
             .get(*tab)
@@ -456,7 +460,7 @@ impl TabViewer for ViewerState {
         }
     }
 
-    fn on_add(&mut self, _surface: SurfaceIndex, _node: NodeIndex) {
+    fn on_add(&mut self, _path: NodePath) {
         self.tab_counter += 1;
         let mut tab = TabConfig::new(format!("View {}", self.tab_counter));
         if let Some(last_tab) = self.tabs.last() {
@@ -468,13 +472,7 @@ impl TabViewer for ViewerState {
         self.pending_add_tab = Some(new_idx);
     }
 
-    fn context_menu(
-        &mut self,
-        ui: &mut egui::Ui,
-        tab: &mut Self::Tab,
-        _surface: SurfaceIndex,
-        _node: NodeIndex,
-    ) {
+    fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab, _path: NodePath) {
         if ui.button("Edit tab info...").clicked() {
             self.editing_tab = Some(*tab);
             ui.close();
@@ -918,6 +916,8 @@ impl ViewerState {
                         let n = planet.areas_of_interest.len() + 1;
                         planet.areas_of_interest.push(AreaOfInterest {
                             name: format!("AOI{}", n),
+                            source: crate::config::AoiSource::Manual,
+                            shape: crate::config::AoiShape::Circle,
                             lat: cm_lat,
                             lon: cm_lon,
                             radius_km: 500.0,
@@ -1005,6 +1005,8 @@ impl ViewerState {
                                     .get(ep_planet_idx)
                                     .map(|p| p.ground_stations.iter().map(|gs| gs.name.clone()).collect())
                                     .unwrap_or_default();
+                                let aoi_same_color = self.tabs[tab_idx].planets
+                                    .get(ep_planet_idx).is_some_and(|p| p.aoi_same_color);
                                 if let Some(aoi) = self.tabs[tab_idx].planets
                                     .get_mut(ep_planet_idx)
                                     .and_then(|p| p.areas_of_interest.get_mut(ep_idx))
@@ -1023,12 +1025,14 @@ impl ViewerState {
                                         ui.label("Radius (km)");
                                         ui.add(egui::DragValue::new(&mut aoi.radius_km).speed(1.0).range(0.0..=f64::MAX));
                                     });
-                                    ui.horizontal(|ui| {
-                                        ui.label("Color");
-                                        let mut c = aoi.color.to_array();
-                                        if ui.color_edit_button_srgba_unmultiplied(&mut c).changed() {
-                                            aoi.color = egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-                                        }
+                                    ui.add_enabled_ui(!aoi_same_color, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Color");
+                                            let mut c = aoi.color.to_array();
+                                            if ui.color_edit_button_srgba_unmultiplied(&mut c).changed() {
+                                                aoi.color = egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+                                            }
+                                        });
                                     });
                                     ui.horizontal(|ui| {
                                         ui.label("GS");
@@ -1361,6 +1365,11 @@ impl ViewerState {
             let planet_name = planet.name.clone();
             let mut ground_stations = planet.ground_stations.clone();
             let mut areas_of_interest = planet.areas_of_interest.clone();
+            let mut aoi_generator = planet.aoi_generator.clone();
+            let mut forest_aoi_generator = planet.forest_aoi_generator.clone();
+            let mut show_aoi_labels = planet.show_aoi_labels;
+            let mut aoi_same_color = planet.aoi_same_color;
+            let mut aoi_color = planet.aoi_color;
             let mut device_layers = planet.device_layers.clone();
             let mut gs_changed = false;
             let mut aoi_changed = false;
@@ -1409,6 +1418,7 @@ impl ViewerState {
                         window_sec,
                         body,
                         start_ts,
+                        None,
                     );
                     pass_cache.passes.insert(idx, p);
                 }
@@ -1427,6 +1437,7 @@ impl ViewerState {
                         window_sec,
                         body,
                         start_ts,
+                        Some(aoi),
                     );
                     pass_cache.passes.insert(gs_count + idx, p);
                 }
@@ -1440,6 +1451,7 @@ impl ViewerState {
             egui::Window::new(format!("Ground - {}", planet_name))
                 .open(&mut self.tabs[tab_idx].planets[planet_idx].show_gs_aoi_window)
                 .default_width(if has_selected { 700.0 } else { 350.0 })
+                .vscroll(true)
                 .show(ui.ctx(), |ui| {
                     ui.columns(if has_selected { 2 } else { 1 }, |cols| {
                         let left = &mut cols[0];
@@ -1505,10 +1517,39 @@ impl ViewerState {
 
                         left.separator();
                         left.heading("Areas of Interest");
+                        left.checkbox(&mut show_aoi_labels, "Show AOI labels");
+                        left.horizontal(|ui| {
+                            ui.checkbox(&mut aoi_same_color, "Same color");
+                            ui.add_enabled_ui(aoi_same_color, |ui| {
+                                ui.color_edit_button_srgba(&mut aoi_color);
+                            });
+                        });
+                        for generator in [&mut aoi_generator, &mut forest_aoi_generator] {
+                            let source = generator.source();
+                            let count = areas_of_interest.iter().filter(|aoi| aoi.source == source).count();
+                            if let Some(action) = generator.ui(left, body == CelestialBody::Earth, count) {
+                                match action {
+                                    crate::aoi::AoiAction::Import => {
+                                        generator.import(&mut areas_of_interest);
+                                        show_aoi_labels = false;
+                                    }
+                                    crate::aoi::AoiAction::Clear => {
+                                        areas_of_interest.retain(|aoi| aoi.source != source);
+                                    }
+                                }
+                                aoi_changed = true;
+                            }
+                        }
                         let mut aoi_to_remove = None;
                         let mut aoi_pass_clicked: Option<usize> = None;
                         for (idx, aoi) in areas_of_interest.iter_mut().enumerate() {
+                            if aoi.source != crate::config::AoiSource::Manual { continue; }
                             left.horizontal(|ui| {
+                                ui.add_enabled_ui(!aoi_same_color, |ui| {
+                                    if ui.color_edit_button_srgba(&mut aoi.color).changed() {
+                                        aoi_changed = true;
+                                    }
+                                });
                                 if ui.add_sized([70.0, 18.0], egui::TextEdit::singleline(&mut aoi.name)).changed() {
                                     aoi_changed = true;
                                 }
@@ -1616,6 +1657,8 @@ impl ViewerState {
                         if left.button("+ Add area of interest").clicked() {
                             areas_of_interest.push(AreaOfInterest {
                                 name: format!("AOI{}", areas_of_interest.len() + 1),
+                                source: crate::config::AoiSource::Manual,
+                                shape: crate::config::AoiShape::Circle,
                                 lat: 0.0,
                                 lon: 0.0,
                                 radius_km: 500.0,
@@ -1823,6 +1866,11 @@ impl ViewerState {
                 self.tabs[tab_idx].planets[planet_idx].areas_of_interest = areas_of_interest;
                 pass_cache.last_compute_time = f64::NEG_INFINITY;
             }
+            self.tabs[tab_idx].planets[planet_idx].aoi_generator = aoi_generator;
+            self.tabs[tab_idx].planets[planet_idx].forest_aoi_generator = forest_aoi_generator;
+            self.tabs[tab_idx].planets[planet_idx].show_aoi_labels = show_aoi_labels;
+            self.tabs[tab_idx].planets[planet_idx].aoi_same_color = aoi_same_color;
+            self.tabs[tab_idx].planets[planet_idx].aoi_color = aoi_color;
             if dev_changed {
                 self.tabs[tab_idx].planets[planet_idx].device_layers = device_layers;
             }
@@ -4060,6 +4108,9 @@ impl ViewerState {
         let show_axes = settings.show_axes;
         let show_magnetic_axis = settings.show_magnetic_axis;
         let show_coverage = settings.show_coverage;
+        let show_pushbrooms = settings.show_pushbrooms;
+        let pushbroom_duration_s = settings.pushbroom_duration_s;
+        let pushbroom_width_km = settings.pushbroom_width_km;
         let coverage_angle = settings.coverage_angle;
         let time = settings.time;
         let rotation = {
@@ -4187,6 +4238,15 @@ impl ViewerState {
         .count();
 
         if num_views > 0 {
+            for (_, positions, _, _, original_idx, _) in &constellations_data {
+                if let Some(cons) = self.tabs[tab_idx].planets[planet_idx].constellations.get_mut(*original_idx) {
+                    let orbit_hash = cons.orbital_config_hash() ^ planet_radius.to_bits();
+                    cons.pushbroom.show = show_pushbrooms;
+                    cons.pushbroom.duration_s = pushbroom_duration_s;
+                    cons.pushbroom.width_km = pushbroom_width_km;
+                    cons.pushbroom.update(positions, time, body_rot_angle, orbit_hash);
+                }
+            }
             let view_height = available.y - 20.0;
 
             let view_width = available.x / num_views as f32;
@@ -4497,6 +4557,9 @@ impl ViewerState {
                             .map(|_| std::collections::HashMap::new())
                             .collect();
                         let gs_locked_for_draw = planet.has_running_cfs();
+                        let pushbrooms: Vec<_> = planet.constellations.iter().enumerate()
+                            .filter(|(_, c)| !c.hidden && c.pushbroom.show)
+                            .map(|(idx, c)| (&c.pushbroom, idx, c.color_offset)).collect();
                         let (rot, new_zoom) = draw_3d_view(
                             ui,
                             Draw3dInput {
@@ -4575,6 +4638,9 @@ impl ViewerState {
                                 physics_colors: &physics_colors,
                                 physics_info: &physics_info,
                                 ground_tracks: &ground_tracks_vec,
+                                pushbrooms: &pushbrooms,
+                                show_aoi_labels: planet.show_aoi_labels,
+                                aoi_color_override: planet.aoi_same_color.then_some(planet.aoi_color),
                                 flash_intensities: &flash_intensities,
                             },
                             Draw3dState {
@@ -4631,6 +4697,9 @@ impl ViewerState {
                 } else if render_planet && is_2d_projection {
                     ui.vertical(|ui| {
                         let planet = &self.tabs[tab_idx].planets[planet_idx];
+                        let pushbrooms: Vec<_> = planet.constellations.iter().enumerate()
+                            .filter(|(_, c)| !c.hidden && c.pushbroom.show)
+                            .map(|(idx, c)| (&c.pushbroom, idx, c.color_offset)).collect();
                         let proj = planet_projection.instance();
                         let rad_ref = if show_radiation_belts || planet.show_radiation_window {
                             Some(&planet.radiation)
@@ -4642,6 +4711,7 @@ impl ViewerState {
                             &format!("ground_{}", view_name),
                             &constellations_data,
                             proj,
+                            &pushbrooms,
                             view_width,
                             view_height,
                             sat_radius,

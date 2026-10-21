@@ -132,6 +132,7 @@ pub struct ConstellationConfig {
     pub hidden: bool,
     pub show_advanced_ui: bool,
     pub show_isl_hover_info: bool,
+    pub pushbroom: crate::pushbroom::Pushbroom,
     pub optical_terminal_preset: OpticalTerminalPreset,
     pub link_budget: LinkBudget,
     pub physics: crate::physics::PhysicsConfig,
@@ -166,6 +167,7 @@ impl ConstellationConfig {
             hidden: false,
             show_advanced_ui: false,
             show_isl_hover_info: false,
+            pushbroom: crate::pushbroom::Pushbroom::default(),
             optical_terminal_preset: OpticalTerminalPreset::Custom,
             link_budget: LinkBudget::default(),
             physics: crate::physics::PhysicsConfig::default(),
@@ -354,9 +356,25 @@ impl SpaceCompReducerPlacement {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AoiSource {
+    Manual,
+    Gdp,
+    Forest,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AoiShape {
+    Circle,
+    // Convex vertices in the local east/north plane, normalized by radius_km.
+    Polygon(Vec<[f64; 2]>),
+}
+
 #[derive(Clone)]
 pub struct AreaOfInterest {
     pub name: String,
+    pub source: AoiSource,
+    pub shape: AoiShape,
     pub lat: f64,
     pub lon: f64,
     pub radius_km: f64,
@@ -432,6 +450,11 @@ pub struct PlanetConfig {
     pub tle_selections: HashMap<TlePreset, (bool, TleLoadState, Option<Vec<TleShell>>)>,
     pub ground_stations: Vec<GroundStation>,
     pub areas_of_interest: Vec<AreaOfInterest>,
+    pub aoi_generator: crate::aoi::AoiGenerator,
+    pub forest_aoi_generator: crate::aoi::AoiGenerator,
+    pub show_aoi_labels: bool,
+    pub aoi_same_color: bool,
+    pub aoi_color: egui::Color32,
     pub device_layers: Vec<DeviceLayer>,
     pub pass_cache: PassPredictionCache,
     pub conjunction_cache: ConjunctionCache,
@@ -497,6 +520,11 @@ impl PlanetConfig {
             tle_selections,
             ground_stations: Vec::new(),
             areas_of_interest: Vec::new(),
+            aoi_generator: crate::aoi::AoiGenerator::default(),
+            forest_aoi_generator: crate::aoi::AoiGenerator::forest(),
+            show_aoi_labels: true,
+            aoi_same_color: false,
+            aoi_color: egui::Color32::from_rgba_unmultiplied(70, 190, 130, 100),
             device_layers: vec![DeviceLayer {
                 name: "CandyTron".to_string(),
                 color: egui::Color32::from_rgb(80, 140, 255),
@@ -626,6 +654,9 @@ pub struct TabSettings {
     pub show_links: bool,
     pub show_gs_links: bool,
     pub show_coverage: bool,
+    pub show_pushbrooms: bool,
+    pub pushbroom_duration_s: f64,
+    pub pushbroom_width_km: f64,
     pub coverage_angle: f64,
     pub show_routing_paths: bool,
     pub show_proxy_links: bool,
@@ -714,6 +745,9 @@ impl Default for TabSettings {
             show_links: true,
             show_gs_links: false,
             show_coverage: false,
+            show_pushbrooms: false,
+            pushbroom_duration_s: 120.0,
+            pushbroom_width_km: 100.0,
             coverage_angle: 50.0,
             show_routing_paths: false,
             show_proxy_links: false,
