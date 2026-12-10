@@ -128,6 +128,8 @@ fn frame(
             draw_3d_view(
                 ui,
                 Draw3dInput {
+                    map_places: crate::map_places::Settings::disabled(),
+                    map_requests: false,
                     search_highlight: None,
                     selected_aoi: None,
                     observation_sampler: sampler,

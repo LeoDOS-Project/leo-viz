@@ -320,6 +320,28 @@ fn esri_control_uses_the_active_tab_and_preserves_texture_fallback() {
 }
 
 #[test]
+fn geographic_overlay_controls_are_per_view_and_earth_only() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    assert!(app.viewer.tabs[0].settings.map_places.names);
+    click_settings(&mut app, &ctx, "Place names");
+    assert!(!app.viewer.tabs[0].settings.map_places.names);
+    assert!(app.viewer.tabs[0].settings.map_places.borders);
+    click_settings(&mut app, &ctx, "Administrative borders");
+    assert!(!app.viewer.tabs[0].settings.map_places.borders);
+    let mut other = TabConfig::new("Mars".into());
+    other.planets[0].celestial_body = CelestialBody::Mars;
+    app.viewer.tabs.push(other);
+    app.viewer.active_tab_idx = 1;
+    click_settings(&mut app, &ctx, "Park boundaries");
+    assert!(app.viewer.tabs[1].settings.map_places.parks);
+    app.viewer.tabs[1].planets[0].celestial_body = CelestialBody::Earth;
+    click_settings(&mut app, &ctx, "Park boundaries");
+    assert!(!app.viewer.tabs[1].settings.map_places.parks);
+    assert!(app.viewer.tabs[0].settings.map_places.parks);
+}
+
+#[test]
 fn theme_button_alternates_the_global_theme() {
     let ctx = egui::Context::default();
     egui_extras::install_image_loaders(&ctx);
@@ -373,6 +395,7 @@ fn reorganized_settings_render_and_the_tabs_menu_controls_auto_cycling() {
     app.viewer.earth_observation.open = false;
     app.viewer.tile_overlay.enabled = false;
     app.viewer.tabs[0].settings.animate = false;
+    app.viewer.tabs[0].settings.map_places = crate::map_places::Settings::disabled();
     let mut draw = |app: &mut App, size: [u32; 2], events| {
         let output = ctx.run(
             egui::RawInput {

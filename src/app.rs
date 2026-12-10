@@ -3051,6 +3051,7 @@ impl eframe::App for App {
         dock_style.tab_bar.show_scroll_bar_on_overflow = false;
         let dock = DockArea::new(&mut self.dock_state).style(dock_style);
         dock.show(ctx, &mut self.viewer);
+        crate::map_places::poll(ctx);
         if let Some(rect) = sidebar_toggle {
             egui::Area::new(egui::Id::new("settings_btn"))
                 .fixed_pos(rect.min)

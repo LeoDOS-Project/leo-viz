@@ -687,6 +687,7 @@ impl ViewMode {
 
 #[derive(Clone)]
 pub struct TabSettings {
+    pub map_places: crate::map_places::Settings,
     pub pushbroom: crate::pushbroom::Settings,
     pub observation_data: leo_sim::acquisition::CaptureProfile,
     pub time: f64,
@@ -777,6 +778,7 @@ pub struct TabSettings {
 impl Default for TabSettings {
     fn default() -> Self {
         Self {
+            map_places: crate::map_places::Settings::default(),
             pushbroom: crate::pushbroom::Settings::default(),
             observation_data: leo_sim::acquisition::CaptureProfile::default(),
             time: 0.0,

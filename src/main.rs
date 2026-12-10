@@ -23,6 +23,7 @@ mod jobs;
 mod kessler;
 mod location_boundary;
 mod location_search;
+mod map_places;
 mod math;
 mod orbit_presets;
 mod pass;

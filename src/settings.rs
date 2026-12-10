@@ -387,6 +387,12 @@ impl ViewerState {
                         "Earth satellite imagery; the texture is used when tiles are unavailable",
                     )
                     .on_disabled_hover_text("Available for Earth only");
+                    ui.add_enabled_ui(has_earth, |ui| {
+                        ui.checkbox(&mut tab.settings.map_places.names, "Place names");
+                        ui.checkbox(&mut tab.settings.map_places.borders, "Administrative borders");
+                        ui.checkbox(&mut tab.settings.map_places.parks, "Park boundaries");
+                        crate::map_places::source_settings(ui);
+                    });
                 });
                 ui.label(egui::RichText::new("Application").strong());
                 ui.indent("planet_application", |ui| {
@@ -776,10 +782,6 @@ impl ViewerState {
                     .on_disabled_hover_text("Requires Show day/night");
                 ui.add_enabled(on, egui::Checkbox::new(&mut s.show_stars, "Show stars and milky way"))
                     .on_hover_text("Display background star field");
-                ui.add_enabled(on, egui::Checkbox::new(&mut s.show_cities, "City labels"))
-                    .on_hover_text("Label major cities on the surface");
-                ui.add_enabled(on, egui::Checkbox::new(&mut s.show_borders, "Country borders"))
-                    .on_hover_text("Draw national border lines");
                 let is_abstract = planets.first().map_or(false, |p| p.skin == crate::celestial::Skin::Abstract);
                 if is_abstract {
                     if let Some(planet) = planets.first_mut() {

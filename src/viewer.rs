@@ -4179,6 +4179,19 @@ impl ViewerState {
             Matrix3::identity()
         };
         let rotation = rotation * sun_y_rotation;
+        let map_places = if render_planet && celestial_body == CelestialBody::Earth {
+            settings.map_places
+        } else {
+            crate::map_places::Settings::disabled()
+        };
+        let map_requests = !self.auto_cycle_tabs
+            && !settings.auto_rotate
+            && !settings.auto_zoom
+            && !settings.sun_fixed_camera
+            && matches!(settings.camera_mode, crate::config::CameraMode::Unlocked)
+            && (planet_projection != crate::projection::ProjectionKind::Orthographic
+                || settings.earth_fixed_camera
+                || !settings.animate);
         let satellite_rotation = if earth_fixed_camera && !sun_fixed_camera {
             rotation * body_y_rotation.transpose()
         } else {
@@ -4625,6 +4638,8 @@ impl ViewerState {
                                 body_rot_angle,
                                 drag_tab_planet: (tab_idx, planet_idx),
                                 detail_bounds,
+                                map_places,
+                                map_requests,
                                 geo_borders: {
                                     #[cfg(not(target_arch = "wasm32"))]
                                     {
@@ -4831,6 +4846,8 @@ impl ViewerState {
                             &mut job_pick,
                             search_bounds,
                             planet.location_search.highlight(),
+                            map_places,
+                            map_requests,
                         );
                         if !job_pick.is_empty() {
                             self.aoi_generator.jobs.pick(job_pick);

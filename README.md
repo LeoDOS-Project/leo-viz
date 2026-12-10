@@ -345,6 +345,24 @@ use the same GPU tile renderer, parent fallbacks and fading across projections.
 The browser downloads at most four tiles concurrently, keeps up to 1,024 decoded
 tiles in memory and uses normal HTTP caching; native builds retain their disk cache.
 Browser cache retention is controlled by the browser, not an offline download guarantee.
+Rendering also contains **Place names**, **Administrative borders** and **Park boundaries**.
+These Earth-only overlays use OpenFreeMap's OpenMapTiles data and work on the globe
+and flat projections in native and browser builds. Names stay upright and are
+filtered by zoom, importance and screen overlap. Broad views show only country
+names. Country names disappear before regions, cities and smaller places appear
+as you zoom in. Administrative detail increases
+with zoom, and park outlines appear at local scales. Outlines reuse the AOI GPU
+renderer. Attribution remains visible at the bottom-right of each enabled view.
+**Map source** accepts another OpenMapTiles-compatible TileJSON endpoint.
+
+The overlay shares its cache and four-request limit across views. It requests
+only sampled visible tiles after navigation settles, never preloads whole areas,
+and stops requesting data for hidden or automatically moving views. Cached data
+can still render while a camera moves automatically. Errors trigger increasing
+retry delays. This is an interactive overlay, not an offline download feature;
+local boundary coverage depends on the mapped source data.
+See [OpenFreeMap](https://openfreemap.org/) and its [terms](https://openfreemap.org/tos/).
+
 The sun/moon button beside **?** changes the global theme.
 Sidebar icons hide and reopen the settings. When collapsed, the reopen icon sits at
 the top-left with space in the view header, leaving the canvas at full width.

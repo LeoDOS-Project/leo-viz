@@ -1374,6 +1374,8 @@ pub struct Draw3dInput<'a> {
     pub body_rot_angle: f64,
     pub drag_tab_planet: (usize, usize),
     pub detail_bounds: Option<DetailLayer>,
+    pub map_places: crate::map_places::Settings,
+    pub map_requests: bool,
     pub geo_borders: &'a [Vec<(f64, f64)>],
     pub geo_cities: &'a [CityLabel],
     pub conjunction_lines: &'a [(ConjunctionInfo, f64)],
@@ -1439,6 +1441,8 @@ pub fn draw_3d_view(
         body_rot_angle,
         drag_tab_planet,
         detail_bounds,
+        map_places,
+        map_requests,
         geo_borders,
         geo_cities,
         conjunction_lines,
@@ -2562,6 +2566,18 @@ pub fn draw_3d_view(
         } else {
             rotation * *body_rotation
         };
+        if map_places.any() && body_key.0 == CelestialBody::Earth {
+            plot_ui.add(crate::map_places::Overlay::new(
+                crate::map_places::Scene::Globe {
+                    rotation: surface_rotation,
+                    radius: planet_radius,
+                    polar_scale: 1.0 - flattening,
+                },
+                map_places,
+                map_requests,
+                gpu_available,
+            ));
+        }
 
         if show_equator {
             let n_pts = 200;
@@ -5904,6 +5920,9 @@ pub fn draw_3d_view(
             flattening,
         );
     }
+    if map_places.any() && body_key.0 == CelestialBody::Earth {
+        crate::map_places::attribution(ui, *response.transform.frame());
+    }
     if observation_sampler && response.response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     } else if response.response.is_pointer_button_down_on() {
@@ -6301,6 +6320,8 @@ pub fn draw_map_view(
     job_pick: &mut Vec<crate::aoi::preview::Hit>,
     requested_bounds: Option<[f64; 4]>,
     search_highlight: Option<&crate::location_search::Place>,
+    map_places: crate::map_places::Settings,
+    map_requests: bool,
 ) -> [f64; 4] {
     let (xmin, xmax) = proj.x_range();
     let (ymin, ymax) = proj.y_range();
@@ -6329,6 +6350,14 @@ pub fn draw_map_view(
             plot_ui.set_plot_bounds(egui_plot::PlotBounds::from_min_max(
                 [xmin, ymin],
                 [xmax, ymax],
+            ));
+        }
+        if map_places.any() {
+            plot_ui.add(crate::map_places::Overlay::new(
+                crate::map_places::Scene::Map(projection_kind),
+                map_places,
+                map_requests,
+                use_gpu,
             ));
         }
         if let Some(area) = search_highlight.and_then(|place| place.area.as_ref()) {
@@ -6740,6 +6769,9 @@ pub fn draw_map_view(
     // Plot applies this frame's gestures after the build closure. Use its
     // final camera and frame, exactly as the satellite and AOI plot items do.
     let plot_bounds = response.transform.bounds();
+    if map_places.any() {
+        crate::map_places::attribution(ui, *response.transform.frame());
+    }
     let bounds = [
         plot_bounds.min()[0],
         plot_bounds.max()[0],
@@ -6890,6 +6922,8 @@ mod map_camera_tests {
                         data.remove_temp::<[f64; 4]>(egui::Id::new("requested_map_bounds"))
                     }),
                     None,
+                    crate::map_places::Settings::disabled(),
+                    false,
                 );
                 let transform = egui_plot::PlotMemory::load(ctx, plot_id)
                     .unwrap()

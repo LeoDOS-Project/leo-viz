@@ -17,7 +17,7 @@ use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub(super) struct Segment {
+pub(crate) struct Segment {
     pub start: [f32; 4],
     pub end: [f32; 4],
     pub anchor: [f32; 4],
@@ -28,15 +28,15 @@ pub(super) struct Segment {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub(super) struct Dot {
+pub(crate) struct Dot {
     pub anchor: [f32; 4],
     pub radius: f32,
     pub color: [u8; 4],
 }
 
-pub(super) struct Geometry {
+pub(crate) struct Geometry {
     id: usize,
-    pub(super) segments: Vec<Segment>,
+    pub(crate) segments: Vec<Segment>,
     pub(super) dots: Vec<Dot>,
 }
 
@@ -247,7 +247,7 @@ impl Resources {
     }
 }
 
-pub(super) struct PaintCallback {
+pub(crate) struct PaintCallback {
     view_id: egui::Id,
     geometry: Arc<Geometry>,
     uniforms: Uniforms,
@@ -341,7 +341,7 @@ impl PaintCallback {
     }
 }
 
-pub(super) fn split_point([x, y]: [f64; 2]) -> [f32; 4] {
+pub(crate) fn split_point([x, y]: [f64; 2]) -> [f32; 4] {
     let high = [x as f32, y as f32];
     [
         high[0],
@@ -351,7 +351,7 @@ pub(super) fn split_point([x, y]: [f64; 2]) -> [f32; 4] {
     ]
 }
 
-pub(super) fn join_point(p: [f32; 4]) -> [f64; 2] {
+pub(crate) fn join_point(p: [f32; 4]) -> [f64; 2] {
     [p[0] as f64 + p[2] as f64, p[1] as f64 + p[3] as f64]
 }
 
