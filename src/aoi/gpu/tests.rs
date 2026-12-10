@@ -186,6 +186,41 @@ fn lit_bounds(pixels: &[u8]) -> Option<Rect> {
 
 #[test]
 #[ignore = "Requires a native GPU"]
+fn globe_fills_preserve_holes_opacity_and_backface_clipping() {
+    let preview = Preview::from_json(br#"{"schema_version":1,"config":{"count":1,"seed":42},"aois":[{"anchor_lon":-90,"anchor_lat":0,"area_km2":1000,"geometry":{"type":"Polygon","coordinates":[[[-94,-4],[-86,-4],[-86,4],[-94,4],[-94,-4]],[[-91,-1],[-91,1],[-89,1],[-89,-1],[-91,-1]]]}}]}"#).unwrap();
+    let mut harness = Harness::new();
+    let frame = Rect::from_min_size(Pos2::ZERO, egui::vec2(SIZE as f32, SIZE as f32));
+    let transform = transform(frame, 700.0);
+    let pixel = |pixels: &[u8], longitude: f64| {
+        let p = crate::aoi::preview::unit([longitude, 0.0]) * RADIUS;
+        let pos = transform.position_from_point(&PlotPoint::new(p.x, p.y));
+        let offset = (pos.y as usize * SIZE as usize + pos.x as usize) * 4;
+        pixels[offset..offset + 3].iter().copied().max().unwrap()
+    };
+    let make =
+        |opacity| callback(&preview, &Matrix3::identity(), &transform, "fills").with_fill(opacity);
+    harness.render(&[make(0.0)], &[0], frame, 1.0);
+    assert_eq!(pixel(&harness.pixels(), -92.0), 0);
+    harness.render(&[make(0.1)], &[0], frame, 1.0);
+    let pixels = harness.pixels();
+    assert_eq!(pixel(&pixels, -90.0), 0, "hole remains empty");
+    let dim = pixel(&pixels, -92.0);
+    assert!((15..=30).contains(&dim), "fill opacity: {dim}");
+    harness.render(&[make(0.2)], &[0], frame, 1.0);
+    assert!((i16::from(pixel(&harness.pixels(), -92.0)) - 2 * i16::from(dim)).abs() <= 2);
+    let hidden = callback(
+        &preview,
+        &crate::math::rotation_from_drag(std::f64::consts::PI, 0.0),
+        &transform,
+        "fills",
+    )
+    .with_fill(0.2);
+    harness.render(&[hidden], &[0], frame, 1.0);
+    assert!(lit_bounds(&harness.pixels()).is_none());
+}
+
+#[test]
+#[ignore = "Requires a native GPU"]
 fn gpu_pixels_match_cpu_projection_and_clip_the_horizon() {
     let mut harness = Harness::new();
     for (lon, lat, extent, ppp, inset) in [
@@ -450,7 +485,9 @@ fn benchmark_three_thousand_environmental_aois() {
                 inland: 2.0,
                 offshore: 1.0,
                 flow: 10.0,
-                compactness: 0.7,
+                max_elongation: 3.0,
+                outline_variation: 0.7,
+                forest_adherence: 0.8,
                 latitude: 70.0,
                 tile_edge: 0.1,
             }),

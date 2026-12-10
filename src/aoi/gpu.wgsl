@@ -4,6 +4,7 @@ struct Uniforms {
     viewport: vec4<f32>,
     params: vec4<f32>,
     map_origin: vec4<f32>,
+    appearance: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
@@ -114,6 +115,41 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let aa = 0.5 / u.viewport.z;
     let coverage = 1.0 - smoothstep(input.half_width - aa, input.half_width + aa, distance);
     let alpha = input.color.a * u.viewport.w * coverage;
+    var rgb = input.color.rgb;
+    if u.params.z > 0.5 {
+        rgb = select(rgb / 12.92, pow((rgb + vec3(0.055)) / 1.055, vec3(2.4)), rgb > vec3(0.04045));
+    }
+    return vec4(rgb * alpha, alpha);
+}
+
+struct FillOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) horizon: f32,
+}
+
+@vertex
+fn fill_vertex(
+    @builtin(vertex_index) vertex: u32,
+    @location(0) a: vec4<f32>, @location(1) b: vec4<f32>, @location(2) c: vec4<f32>,
+    @location(3) anchor: vec4<f32>, @location(4) radius: f32, @location(5) color: vec4<f32>,
+) -> FillOutput {
+    var output: FillOutput;
+    output.color = color;
+    output.horizon = -1.0;
+    output.position = vec4(2.0, 2.0, 0.0, 1.0);
+    if radius * u.params.y < 3.0 || !visible(anchor, radius) { return output; }
+    let points = array<vec4<f32>, 3>(a, b, c);
+    let p = project(points[vertex]);
+    output.position = vec4(p.xy / u.viewport.xy * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
+    output.horizon = p.z;
+    return output;
+}
+
+@fragment
+fn fill_fragment(input: FillOutput) -> @location(0) vec4<f32> {
+    if input.horizon < 0.0 { discard; }
+    let alpha = input.color.a * u.appearance.x;
     var rgb = input.color.rgb;
     if u.params.z > 0.5 {
         rgb = select(rgb / 12.92, pow((rgb + vec3(0.055)) / 1.055, vec3(2.4)), rgb > vec3(0.04045));

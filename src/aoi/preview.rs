@@ -9,19 +9,51 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-#[derive(Deserialize)]
-struct Document {
-    schema_version: u32,
-    config: Config,
-    aois: Vec<Record>,
+#[derive(Deserialize, Serialize)]
+pub(super) struct Document {
+    pub schema_version: u32,
+    pub config: Config,
+    pub aois: Vec<Record>,
 }
-#[derive(Deserialize)]
-struct Config {
-    seed: u32,
-    count: usize,
+impl Document {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.schema_version != 1
+            || self.aois.is_empty()
+            || self.aois.len() > 50_000
+            || self.aois.len() != self.config.count
+        {
+            return Err("Invalid AOI response version or count".into());
+        }
+        let mut identifiers = std::collections::HashSet::with_capacity(self.aois.len());
+        for (index, aoi) in self.aois.iter().enumerate() {
+            let source = if aoi.source_kind.is_empty() {
+                "gdp"
+            } else {
+                &aoi.source_kind
+            };
+            let id = if aoi.id.is_empty() {
+                format!("aoi-{index:08}")
+            } else {
+                aoi.id.clone()
+            };
+            if !identifiers.insert(format!("{source}:{id}")) {
+                return Err("Duplicate AOI identifier".into());
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Deserialize, Serialize)]
+pub(super) struct Config {
+    pub seed: u32,
+    pub count: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub source_seeds: std::collections::BTreeMap<String, u32>,
 }
 #[derive(Deserialize, Serialize)]
 pub(super) struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduction: Option<super::compact::Reduction>,
     #[serde(default)]
     pub id: String,
     pub anchor_lon: f64,
@@ -122,11 +154,27 @@ struct Boundary {
     rings: Vec<Detail>,
     polygons: Vec<Vec<Vec<[f64; 2]>>>,
     color: [u8; 3],
+    fill: super::fill::Fill,
+    path_truncated: bool,
+    path_length_km: Option<f64>,
+    reduction: Option<super::compact::Reduction>,
+}
+
+/// Expensive per-AOI render preparation can be done independently on workers.
+pub(super) struct PreparedRecord {
+    aoi: crate::jobs::model::AoiRef,
+    boundary: Boundary,
 }
 
 pub(crate) struct Preview {
     pub aois: Vec<crate::jobs::model::AoiRef>,
     pub count: usize,
+    pub edge_count: usize,
+    pub max_edges: usize,
+    pub original_edges: usize,
+    pub removed_holes: usize,
+    pub removed_parts: usize,
+    pub max_area_change: f64,
     pub mean_area: f64,
     pub min_area: f64,
     pub max_area: f64,
@@ -142,7 +190,7 @@ pub(crate) struct Preview {
     pending_projections: Mutex<std::collections::HashSet<i32>>,
 }
 
-fn unit([lon, lat]: [f64; 2]) -> Vector3<f64> {
+pub(super) fn unit([lon, lat]: [f64; 2]) -> Vector3<f64> {
     let (lon, lat) = (-lon.to_radians(), lat.to_radians());
     Vector3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin())
 }
@@ -181,6 +229,97 @@ fn ring(points: Vec<[f64; 2]>) -> Result<Vec<Vector3<f64>>, String> {
 }
 
 impl Preview {
+    /// Serialize original coordinates, never the simplified display outlines.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn serialize_records<S: serde::ser::SerializeSeq>(
+        &self,
+        seq: &mut S,
+    ) -> Result<(), S::Error> {
+        #[derive(Serialize)]
+        struct GeometryRef<'a> {
+            r#type: &'static str,
+            coordinates: &'a Vec<Vec<Vec<[f64; 2]>>>,
+        }
+        #[derive(Serialize)]
+        struct RecordRef<'a> {
+            id: &'a str,
+            source_kind: &'a str,
+            anchor_lon: f64,
+            anchor_lat: f64,
+            area_km2: f64,
+            geometry: GeometryRef<'a>,
+            path_truncated: bool,
+            path_length_km: Option<f64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reduction: &'a Option<super::compact::Reduction>,
+        }
+        for (a, b) in self.aois.iter().zip(&self.boundaries) {
+            seq.serialize_element(&RecordRef {
+                id: &a.id,
+                source_kind: &a.source,
+                anchor_lon: a.longitude,
+                anchor_lat: a.latitude,
+                area_km2: a.area_km2,
+                geometry: GeometryRef {
+                    r#type: "MultiPolygon",
+                    coordinates: &b.polygons,
+                },
+                path_truncated: b.path_truncated,
+                path_length_km: b.path_length_km,
+                reduction: &b.reduction,
+            })?;
+        }
+        Ok(())
+    }
+    pub(super) fn record(&self, index: usize) -> Record {
+        let a = &self.aois[index];
+        let b = &self.boundaries[index];
+        Record {
+            id: a.id.clone(),
+            source_kind: a.source.clone(),
+            anchor_lon: a.longitude,
+            anchor_lat: a.latitude,
+            area_km2: a.area_km2,
+            geometry: Geometry::MultiPolygon(b.polygons.clone()),
+            path_truncated: b.path_truncated,
+            path_length_km: b.path_length_km,
+            reduction: b.reduction.clone(),
+        }
+    }
+    pub(super) fn complexity_ui(&self, ui: &mut egui::Ui) {
+        ui.small(format!(
+            "Boundary edges: {} · average {:.1} · maximum {} per AOI",
+            self.edge_count,
+            self.edge_count as f64 / self.count.max(1) as f64,
+            self.max_edges
+        ));
+        if self.original_edges > self.edge_count {
+            ui.small(format!(
+                "Reduced from {} edges · largest area change {:.1}% · {} holes / {} pieces removed",
+                self.original_edges,
+                self.max_area_change * 100.0,
+                self.removed_holes,
+                self.removed_parts
+            ));
+        }
+        let gpu = self.gpu_geometry();
+        ui.small(format!(
+            "GPU geometry: {} outline segments across detail levels · {} fill triangles",
+            gpu.segments.len(),
+            gpu.triangles.len()
+        ));
+    }
+    pub(crate) fn capture_regions(&self) -> Vec<leo_capture::geometry::Region> {
+        self.aois
+            .iter()
+            .zip(&self.boundaries)
+            .map(|(a, b)| leo_capture::geometry::Region {
+                job_key: a.key(),
+                polygons: b.polygons.clone(),
+            })
+            .collect()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_areas(
         areas: &[crate::config::AreaOfInterest],
@@ -209,6 +348,7 @@ impl Preview {
                 .collect();
             points.push(points[0]);
             preview.push_record(Record {
+                reduction: None,
                 id: format!("manual-{index}"),
                 anchor_lon: area.lon,
                 anchor_lat: area.lat,
@@ -274,6 +414,7 @@ impl Preview {
             / 1e6;
         let mut preview = Self::empty(1, 0);
         preview.push_record(Record {
+            reduction: None,
             id: "mapped-search-boundary".into(),
             anchor_lon: anchor[0],
             anchor_lat: anchor[1],
@@ -310,27 +451,51 @@ impl Preview {
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
         let doc: Document =
             serde_json::from_slice(bytes).map_err(|e| format!("Invalid AOI response: {e}"))?;
-        if doc.schema_version != 1
-            || doc.aois.is_empty()
-            || doc.aois.len() > 50_000
-            || doc.aois.len() != doc.config.count
-        {
-            return Err("Invalid AOI response version or count".into());
-        }
+        Self::from_document(doc)
+    }
+
+    pub(super) fn from_document(doc: Document) -> Result<Self, String> {
+        doc.validate()?;
         let mut preview = Self::empty(doc.config.count, doc.config.seed);
-        let mut identifiers = std::collections::HashSet::new();
         for aoi in doc.aois {
             preview.push_record(aoi)?;
-            if !identifiers.insert(preview.aois.last().unwrap().key()) {
-                return Err("Duplicate AOI identifier".into());
-            }
         }
+        Ok(preview.finish())
+    }
+
+    /// Prepare saved geometry on the same bounded pool used by generation.
+    /// Ordered results preserve fallback IDs, colors, and workload identities.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn from_document_parallel(
+        doc: Document,
+        workers: usize,
+        mut progress: impl FnMut(&'static str, usize, usize),
+    ) -> Result<Self, String> {
+        doc.validate()?;
+        let total = doc.config.count;
+        let prepared = leo_capture::parallel::map(
+            doc.aois.into_iter().enumerate().collect(),
+            workers,
+            |(index, aoi)| Self::prepare_record(aoi, index),
+            |done, total| progress("Preparing saved geometry", done, total),
+        )?;
+        let mut preview = Self::empty(total, doc.config.seed);
+        for aoi in prepared {
+            preview.push_prepared(aoi);
+        }
+        progress("Building display buffers", total, total);
         Ok(preview.finish())
     }
 
     pub(super) fn empty(count: usize, seed: u32) -> Self {
         Self {
             aois: Vec::with_capacity(count),
+            edge_count: 0,
+            max_edges: 0,
+            original_edges: 0,
+            removed_holes: 0,
+            removed_parts: 0,
+            max_area_change: 0.0,
             count,
             mean_area: 0.0,
             min_area: f64::INFINITY,
@@ -349,6 +514,11 @@ impl Preview {
     }
 
     pub(super) fn push_record(&mut self, aoi: Record) -> Result<(), String> {
+        let prepared = Self::prepare_record(aoi, self.aois.len())?;
+        self.push_prepared(prepared);
+        Ok(())
+    }
+    pub(super) fn prepare_record(aoi: Record, index: usize) -> Result<PreparedRecord, String> {
         const COLORS: [[u8; 3]; 6] = [
             [61, 222, 230],
             [255, 190, 86],
@@ -357,8 +527,6 @@ impl Preview {
             [244, 142, 189],
             [235, 226, 136],
         ];
-        let index = self.aois.len();
-        let preview = &mut *self;
         if !aoi.area_km2.is_finite()
             || aoi.area_km2 <= 0.0
             || !aoi.anchor_lon.is_finite()
@@ -373,6 +541,20 @@ impl Preview {
             Geometry::Polygon(p) => vec![p],
             Geometry::MultiPolygon(p) => p,
         };
+        if let Some(r) = &aoi.reduction {
+            if !r.original_area_km2.is_finite()
+                || r.original_area_km2 <= 0.0
+                || r.original_edges < super::compact::edges(&polygons)
+            {
+                return Err("Invalid AOI simplification metadata".into());
+            }
+        }
+        if aoi
+            .path_length_km
+            .is_some_and(|length| !length.is_finite() || length <= 0.0)
+        {
+            return Err("Invalid AOI path length".into());
+        }
         let rings = polygons
             .iter()
             .flatten()
@@ -403,11 +585,14 @@ impl Preview {
             latitude: aoi.anchor_lat,
             geometry_hash: crate::jobs::model::hash(&serde_json::to_vec(&polygons).unwrap()),
         };
-        preview.aois.push(metadata);
-        preview.boundaries.push(Boundary {
+        let boundary = Boundary {
             anchor,
             radius,
             rings: rings.into_iter().map(Detail::new).collect(),
+            fill: super::fill::Fill::new(&polygons)?,
+            path_truncated: aoi.path_truncated,
+            path_length_km: aoi.path_length_km,
+            reduction: aoi.reduction,
             polygons,
             color: match aoi.source_kind.as_str() {
                 "forest" => [130, 231, 158],
@@ -415,18 +600,37 @@ impl Preview {
                 "coast" => [255, 190, 86],
                 _ => COLORS[index % COLORS.len()],
             },
-        });
-        preview.truncated_paths += usize::from(aoi.path_truncated);
-        if let Some(length) = aoi.path_length_km {
-            if !length.is_finite() || length <= 0.0 {
-                return Err("Invalid AOI path length".into());
-            }
-            *preview.mean_path_length.get_or_insert(0.0) += length / preview.count as f64;
+        };
+        Ok(PreparedRecord {
+            aoi: metadata,
+            boundary,
+        })
+    }
+    pub(super) fn push_prepared(&mut self, prepared: PreparedRecord) {
+        let PreparedRecord { aoi, boundary } = prepared;
+        let edges = super::compact::edges(&boundary.polygons);
+        self.edge_count += edges;
+        self.max_edges = self.max_edges.max(edges);
+        self.original_edges += boundary
+            .reduction
+            .as_ref()
+            .map_or(edges, |r| r.original_edges);
+        if let Some(r) = &boundary.reduction {
+            self.removed_holes += r.removed_holes;
+            self.removed_parts += r.removed_parts;
+            self.max_area_change = self
+                .max_area_change
+                .max((aoi.area_km2 / r.original_area_km2 - 1.0).abs());
         }
-        preview.mean_area += aoi.area_km2 / preview.count as f64;
-        preview.min_area = preview.min_area.min(aoi.area_km2);
-        preview.max_area = preview.max_area.max(aoi.area_km2);
-        Ok(())
+        self.truncated_paths += usize::from(boundary.path_truncated);
+        if let Some(length) = boundary.path_length_km {
+            *self.mean_path_length.get_or_insert(0.0) += length / self.count as f64;
+        }
+        self.mean_area += aoi.area_km2 / self.count as f64;
+        self.min_area = self.min_area.min(aoi.area_km2);
+        self.max_area = self.max_area.max(aoi.area_km2);
+        self.aois.push(aoi);
+        self.boundaries.push(boundary);
     }
 
     pub(super) fn finish(mut self) -> Self {
@@ -449,11 +653,24 @@ impl Preview {
     pub(super) fn gpu_geometry(&self) -> Arc<super::gpu::Geometry> {
         Arc::clone(self.gpu_geometry.get_or_init(|| {
             let mut segments = Vec::new();
+            let mut triangles = Vec::new();
             let mut dots = Vec::with_capacity(self.boundaries.len());
             for boundary in &self.boundaries {
                 let pack = |p: Vector3<f64>| [p.x as f32, p.y as f32, p.z as f32, 0.0];
                 let anchor = pack(boundary.anchor);
                 let color = [boundary.color[0], boundary.color[1], boundary.color[2], 255];
+                triangles.extend(
+                    boundary
+                        .fill
+                        .triangles
+                        .iter()
+                        .map(|t| super::gpu::Triangle {
+                            points: t.map(pack),
+                            anchor,
+                            radius: boundary.radius as f32,
+                            color,
+                        }),
+                );
                 dots.push(super::gpu::Dot {
                     anchor,
                     radius: boundary.radius as f32,
@@ -483,7 +700,9 @@ impl Preview {
                     }
                 }
             }
-            Arc::new(super::gpu::Geometry::new(segments, dots))
+            let mut geometry = super::gpu::Geometry::new(segments, dots);
+            geometry.triangles = triangles;
+            Arc::new(geometry)
         }))
     }
 
@@ -682,6 +901,7 @@ pub(crate) struct Overlay {
     radius: f64,
     polar_scale: f64,
     opacity: f32,
+    fill_opacity: f32,
     selected: Option<usize>,
     use_gpu: bool,
     projection: Option<crate::projection::ProjectionKind>,
@@ -702,10 +922,16 @@ impl Overlay {
             radius,
             polar_scale: 1.0 - flattening,
             opacity,
+            fill_opacity: 0.1,
             selected: None,
             use_gpu: false,
             projection: None,
         }
+    }
+
+    pub fn with_fill(mut self, opacity: f32) -> Self {
+        self.fill_opacity = opacity.clamp(0.0, 1.0);
+        self
     }
 
     pub fn projected(
@@ -953,7 +1179,12 @@ impl Overlay {
         ]);
         key.extend(transform.bounds().min());
         key.extend(transform.bounds().max());
-        key.extend([self.radius, self.polar_scale, self.opacity as f64]);
+        key.extend([
+            self.radius,
+            self.polar_scale,
+            self.opacity as f64,
+            self.fill_opacity as f64,
+        ]);
         let scale = transform
             .dpos_dvalue_x()
             .abs()
@@ -1057,6 +1288,17 @@ impl Overlay {
                 }
                 continue;
             }
+            if self.fill_opacity > 0.0 {
+                let fill_color = Color32::from_rgba_unmultiplied(
+                    boundary.color[0],
+                    boundary.color[1],
+                    boundary.color[2],
+                    (self.fill_opacity * 255.0).round() as u8,
+                );
+                boundary
+                    .fill
+                    .paint(&mut mesh, fill_color, *frame, |p| self.project(p), &screen);
+            }
             for detail in &boundary.rings {
                 let ring = detail.at_scale(scale);
                 let mut previous = self.project(ring[0]);
@@ -1157,7 +1399,8 @@ impl PlotItem for Overlay {
                     self.opacity,
                     transform,
                 )
-            };
+            }
+            .with_fill(self.fill_opacity);
             shapes
                 .push(egui_wgpu::Callback::new_paint_callback(*transform.frame(), callback).into());
         } else {
@@ -1264,6 +1507,38 @@ mod tests {
         });
         output.textures_delta.clear();
     }
+    #[test]
+    fn fill_opacity_is_independent_cached_and_clipped_at_the_horizon() {
+        let preview = Arc::new(Preview::from_json(br#"{"schema_version":1,"config":{"seed":42,"count":1},"aois":[{"area_km2":100,"anchor_lon":-90,"anchor_lat":0,"geometry":{"type":"Polygon","coordinates":[[[-91,-1],[-89,-1],[-89,1],[-91,1],[-91,-1]]]}}]}"#).unwrap());
+        let transform = PlotTransform::new(
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 800.)),
+            PlotBounds::new_symmetrical(1000.),
+            [false, false],
+        );
+        let overlay = Overlay::new(preview.clone(), Matrix3::identity(), 6371., 0., 0.8);
+        let mesh = overlay.cached_mesh(&transform);
+        assert!(mesh.is_valid());
+        assert!(mesh.vertices.iter().any(|v| v.color.a() == 26)); // 10% fill
+        assert!(mesh.vertices.iter().any(|v| v.color.a() == 204)); // 80% outline
+        let unfilled = overlay.with_fill(0.).cached_mesh(&transform);
+        assert!(!Arc::ptr_eq(&mesh, &unfilled));
+        assert!(!unfilled.vertices.iter().any(|v| v.color.a() == 26));
+        assert!(mesh.indices.len() > unfilled.indices.len());
+        let turn = crate::math::rotation_from_drag(std::f64::consts::PI, 0.);
+        assert!(Overlay::new(preview.clone(), turn, 6371., 0., 0.8)
+            .mesh(&transform)
+            .vertices
+            .is_empty());
+        let limb = crate::math::rotation_from_drag(std::f64::consts::FRAC_PI_2, 0.);
+        let globe = PlotTransform::new(
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 800.)),
+            PlotBounds::new_symmetrical(7000.),
+            [false, false],
+        );
+        let clipped = Overlay::new(preview, limb, 6371., 0., 0.8).mesh(&globe);
+        assert!(clipped.is_valid() && !clipped.vertices.is_empty());
+    }
+
     #[test]
     fn picks_interiors_holes_overlaps_and_dateline_without_backside_hits() {
         let geometry = serde_json::json!({"type":"Polygon", "coordinates":[
@@ -1420,6 +1695,103 @@ mod tests {
         assert!(ring(vec![[0.0, 0.0]; 3]).is_err());
         assert!(ring(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]).is_err());
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_loading_preserves_geometry_order_ids_and_display_buffers() {
+        let shapes = [
+            serde_json::json!({"type": "Polygon", "coordinates": [
+                [[22,45],[29,45],[29,52],[22,52],[22,45]],
+                [[25,48],[26,48],[26,49],[25,49],[25,48]]
+            ]}),
+            serde_json::json!({"type": "MultiPolygon", "coordinates": [
+                [[[179,-2],[180,-2],[180,2],[179,2],[179,-2]]],
+                [[[-180,-2],[-179,-2],[-179,2],[-180,2],[-180,-2]]]
+            ]}),
+        ];
+        let records: Vec<_> = (0..72)
+            .map(|i| {
+                serde_json::json!({
+                    "id": if i % 3 == 0 { String::new() } else { format!("explicit-{i}") },
+                    "source_kind": (["", "forest", "river", "coast"][i % 4]),
+                    "area_km2": 1000, "anchor_lon": 25.5, "anchor_lat": 48.7,
+                    "geometry": shapes[i % 2]
+                })
+            })
+            .collect();
+        let json = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1, "config": {"count": records.len(), "seed": 42}, "aois": records
+        }))
+        .unwrap();
+        let serial = Preview::from_json(&json).unwrap();
+        let mut completed = Vec::new();
+        let parallel = Preview::from_document_parallel(
+            serde_json::from_slice(&json).unwrap(),
+            3,
+            |_, done, total| {
+                assert_eq!(total, 72);
+                completed.push(done);
+            },
+        )
+        .unwrap();
+        assert_eq!(serial.aois, parallel.aois);
+        assert_eq!(serial.aois[0].id, "aoi-00000000");
+        assert_eq!(serial.edge_count, parallel.edge_count);
+        assert_eq!(serial.mean_area, parallel.mean_area);
+        for i in 0..serial.count {
+            assert_eq!(
+                serde_json::to_vec(&serial.record(i)).unwrap(),
+                serde_json::to_vec(&parallel.record(i)).unwrap()
+            );
+        }
+        assert_eq!(completed.first(), Some(&0));
+        assert_eq!(completed.last(), Some(&72));
+        assert!(completed.windows(2).all(|w| w[0] <= w[1]));
+        let (a, b) = (serial.gpu_geometry(), parallel.gpu_geometry());
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&a.segments),
+            bytemuck::cast_slice::<_, u8>(&b.segments)
+        );
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&a.triangles),
+            bytemuck::cast_slice::<_, u8>(&b.triangles)
+        );
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&a.dots),
+            bytemuck::cast_slice::<_, u8>(&b.dots)
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_loading_rejects_invalid_documents_and_resolved_duplicate_ids() {
+        let valid = serde_json::json!({
+            "schema_version": 1, "config": {"count": 2, "seed": 42},
+            "aois": [
+                {"area_km2": 100, "anchor_lon": 0, "anchor_lat": 0,
+                 "geometry": {"type": "Polygon", "coordinates": [[[0,0],[1,0],[1,1],[0,0]]]}},
+                {"area_km2": 100, "anchor_lon": 0, "anchor_lat": 0,
+                 "geometry": {"type": "Polygon", "coordinates": [[[0,0],[1,0],[1,1],[0,0]]]}}
+            ]
+        });
+        let mut duplicate = valid.clone();
+        duplicate["aois"][1]["id"] = "aoi-00000000".into();
+        duplicate["aois"][1]["source_kind"] = "gdp".into();
+        let mut count = valid.clone();
+        count["config"]["count"] = 3.into();
+        let mut version = valid.clone();
+        version["schema_version"] = 2.into();
+        let mut ring = valid;
+        ring["aois"][1]["geometry"]["coordinates"][0][3][0] = 2.into();
+        for value in [duplicate, count, version, ring] {
+            assert!(Preview::from_document_parallel(
+                serde_json::from_value(value).unwrap(),
+                2,
+                |_, _, _| {},
+            )
+            .is_err());
+        }
+    }
     #[test]
     fn front_and_back_globes_render_different_geometry() {
         let preview = Preview::from_json(br#"{"schema_version":1,"config":{"seed":42,"count":1},"aois":[{"area_km2":100,"anchor_lon":-90,"anchor_lat":0,"geometry":{"type":"Polygon","coordinates":[[[-91,-1],[-89,-1],[-89,1],[-91,1],[-91,-1]]]}}]}"#).unwrap();
@@ -1452,6 +1824,9 @@ mod tests {
                 hotspot_count: 256,
                 hotspot_spread: 10.0,
                 hotspot_fraction: 0.8,
+                shape: "oriented_rectangle".into(),
+                random_rotation: true,
+                max_aspect: 3.0,
             }),
             Some(super::super::data::load(&super::super::data::Input::default(), "gdp").unwrap()),
         )

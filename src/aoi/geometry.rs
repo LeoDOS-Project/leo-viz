@@ -1,6 +1,9 @@
 //! Compact equal-area tile footprints; work is bounded by local geometry, not Earth-sized bitmaps.
 use super::preview::Geometry;
-use geo::{algorithm::unary_union, BoundingRect, Coord, MapCoords, MultiPolygon, Polygon, Rect};
+use geo::{
+    algorithm::unary_union, BooleanOps, BoundingRect, Coord, LineString, MapCoords, MultiPolygon,
+    Polygon, Rect,
+};
 use std::{collections::BTreeMap, f64::consts::PI};
 
 pub(super) const RADIUS: f64 = leo_sim::geometry::EARTH_RADIUS_KM;
@@ -226,6 +229,153 @@ pub(super) fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon<f64> {
     Rect::new(Coord { x: x0, y: y0 }, Coord { x: x1, y: y1 }).to_polygon()
 }
 
+/// Ground dimensions in a local Lambert equal-area plane. Sample curved edges
+/// before splitting at the dateline, including rectangles enclosing a pole.
+pub(super) fn oriented_rectangle(
+    anchor: [f64; 2],
+    area: f64,
+    aspect: f64,
+    bearing: f64,
+) -> Result<Geometry, String> {
+    let (width, height) = ((area * aspect).sqrt(), (area / aspect).sqrt());
+    if width.hypot(height) >= 4.0 * RADIUS {
+        return Err("Rectangle exceeds its local equal-area projection".into());
+    }
+    let (slon, clon) = anchor[0].to_radians().sin_cos();
+    let (slat, clat) = anchor[1].to_radians().sin_cos();
+    let center = [clat * clon, clat * slon, slat];
+    let east = [-slon, clon, 0.0];
+    let north = [-slat * clon, -slat * slon, clat];
+    let (s, c) = bearing.sin_cos();
+    let geographic = |p: [f64; 2]| {
+        let (x, y) = (p[0] * c + p[1] * s, -p[0] * s + p[1] * c);
+        let squared = (x * x + y * y) / RADIUS.powi(2);
+        let xyz: [f64; 3] = std::array::from_fn(|i| {
+            (1.0 - squared / 2.0) * center[i]
+                + (1.0 - squared / 4.0).max(0.0).sqrt() * (x * east[i] + y * north[i]) / RADIUS
+        });
+        [
+            xyz[1].atan2(xyz[0]).to_degrees(),
+            xyz[2].clamp(-1.0, 1.0).asin().to_degrees(),
+        ]
+    };
+    let corners = [
+        [-width / 2.0, -height / 2.0],
+        [width / 2.0, -height / 2.0],
+        [width / 2.0, height / 2.0],
+        [-width / 2.0, height / 2.0],
+    ];
+    let mut points = Vec::new();
+    for i in 0..4 {
+        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+        let steps = ((b[0] - a[0]).hypot(b[1] - a[1]) / 5.0).ceil().max(1.0) as usize;
+        for j in 0..steps {
+            let t = j as f64 / steps as f64;
+            points.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+        }
+    }
+    points.push(points[0]);
+    for _ in 0..12 {
+        let mut refined = Vec::new();
+        let mut changed = false;
+        for pair in points.windows(2) {
+            refined.push(pair[0]);
+            let delta =
+                (geographic(pair[1])[0] - geographic(pair[0])[0] + 180.0).rem_euclid(360.0) - 180.0;
+            if delta.abs() > 1.0 {
+                refined.push([
+                    (pair[0][0] + pair[1][0]) / 2.0,
+                    (pair[0][1] + pair[1][1]) / 2.0,
+                ]);
+                changed = true;
+            }
+        }
+        refined.push(points[0]);
+        points = refined;
+        if !changed {
+            break;
+        }
+    }
+    let mut ring: Vec<Coord<f64>> = Vec::with_capacity(points.len() + 3);
+    for p in points {
+        let [mut x, y] = geographic(p);
+        if let Some(previous) = ring.last() {
+            x = previous.x + (x - previous.x + 180.0).rem_euclid(360.0) - 180.0;
+        }
+        ring.push(Coord { x, y });
+    }
+    let first = ring[0];
+    let last = *ring.last().unwrap();
+    if (last.x - first.x).abs() > 180.0 {
+        let pole = if anchor[1] >= 0.0 { 90.0 } else { -90.0 };
+        ring.extend([
+            Coord { x: last.x, y: pole },
+            Coord {
+                x: first.x,
+                y: pole,
+            },
+            first,
+        ]);
+    } else {
+        *ring.last_mut().unwrap() = first;
+    }
+    let polygon = Polygon::new(LineString(ring), vec![]);
+    let bounds = polygon
+        .bounding_rect()
+        .ok_or("Rectangle has no geographic area")?;
+    let mut parts = Vec::new();
+    let lo = ((bounds.min().x + 180.0) / 360.0).floor() as i32;
+    let hi = ((bounds.max().x + 180.0) / 360.0).floor() as i32;
+    for turn in lo..=hi {
+        let offset = f64::from(turn) * 360.0;
+        let clipped =
+            polygon.intersection(&rectangle(-180.0 + offset, -90.0, 180.0 + offset, 90.0));
+        parts.extend(
+            clipped
+                .map_coords(|p| Coord {
+                    x: (p.x - offset).clamp(-180.0, 180.0),
+                    y: p.y,
+                })
+                .0,
+        );
+    }
+    if parts.is_empty() {
+        return Err("Rectangle has no geographic area".into());
+    }
+    // Wrapped polar pieces can meet along the original start meridian.
+    let polygons = unary_union(&parts);
+    Ok(Geometry::MultiPolygon(
+        polygons
+            .0
+            .iter()
+            .map(|p| {
+                std::iter::once(p.exterior())
+                    .chain(p.interiors())
+                    .map(|r| {
+                        let mut points = Vec::new();
+                        for edge in r.0.windows(2) {
+                            // A polar cap's closing edge can span a whole turn.
+                            // Explicit intermediate meridians keep the capture
+                            // engine's split-at-dateline contract unambiguous.
+                            let steps =
+                                ((edge[1].x - edge[0].x).abs() / 180.0).ceil().max(1.0) as usize;
+                            for i in 0..steps {
+                                let t = i as f64 / steps as f64;
+                                points.push([
+                                    (edge[0].x + t * (edge[1].x - edge[0].x)).clamp(-180.0, 180.0),
+                                    (edge[0].y + t * (edge[1].y - edge[0].y)).clamp(-90.0, 90.0),
+                                ]);
+                            }
+                        }
+                        points.push(points[0]);
+                        points
+                    })
+                    .collect()
+            })
+            .collect(),
+    ))
+}
+
 pub(super) fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
     let p = a[1].to_radians();
     let q = b[1].to_radians();
@@ -266,6 +416,85 @@ pub(super) fn geographic(p: Coord<f64>, anchor: [f64; 2]) -> [f64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ground_rectangles_preserve_area_at_seams_and_poles() {
+        use geo::{Contains, Point, Validation};
+        for anchor in [
+            [0.0, 0.0],
+            [12.0, 60.0],
+            [120.0, 80.0],
+            [179.99, 45.0],
+            [-179.99, -45.0],
+            [30.0, 89.99],
+            [30.0, -89.99],
+        ] {
+            for angle in [0.0_f64, 23.0, 90.0, 145.0] {
+                let Geometry::MultiPolygon(parts) =
+                    oriented_rectangle(anchor, 100.0, 2.0, angle.to_radians()).unwrap()
+                else {
+                    panic!()
+                };
+                let polygons = MultiPolygon(
+                    parts
+                        .iter()
+                        .map(|p| {
+                            let lines: Vec<LineString<f64>> = p
+                                .iter()
+                                .map(|r| r.iter().map(|p| (p[0], p[1])).collect())
+                                .collect();
+                            Polygon::new(lines[0].clone(), lines[1..].to_vec())
+                        })
+                        .collect(),
+                );
+                assert!(
+                    polygons.is_valid(),
+                    "{anchor:?}, {angle}: {:?}",
+                    polygons.validation_errors()
+                );
+                assert!(
+                    polygons.contains(&Point::new(anchor[0], anchor[1])),
+                    "{anchor:?}, {angle}"
+                );
+                // Integrate the GeoJSON's straight lon/lat edges on the same sphere.
+                let area: f64 = parts
+                    .iter()
+                    .map(|p| {
+                        p.iter()
+                            .map(|ring| {
+                                ring.windows(2)
+                                    .map(|w| {
+                                        let a = w[0][1].to_radians();
+                                        let b = w[1][1].to_radians();
+                                        let half = (b - a) / 2.0;
+                                        let sinc = if half.abs() < 1e-12 {
+                                            1.0
+                                        } else {
+                                            half.sin() / half
+                                        };
+                                        (w[1][0] - w[0][0]).to_radians()
+                                            * ((a + b) / 2.0).sin()
+                                            * sinc
+                                    })
+                                    .sum::<f64>()
+                            })
+                            .sum::<f64>()
+                            .abs()
+                            * RADIUS.powi(2)
+                    })
+                    .sum();
+                assert!((area - 100.0).abs() < 0.02, "{anchor:?}, {angle}: {area}");
+                assert!(parts
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .all(|p| p[0].abs() <= 180.0 && p[1].abs() <= 90.0));
+                assert!(parts
+                    .iter()
+                    .flatten()
+                    .all(|r| r.windows(2).all(|w| (w[1][0] - w[0][0]).abs() <= 180.0)));
+            }
+        }
+    }
     #[test]
     fn rectangles_wrap_without_losing_tiles() {
         let grid = Grid::new(0.1);

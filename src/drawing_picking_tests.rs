@@ -135,7 +135,7 @@ fn frame(
                     observation_sampler: sampler,
                     observation_marker: None,
                     pushbroom: None,
-                    generated_aois: vec![(preview, 1.0)],
+                    generated_aois: vec![(preview, 1.0, 0.1)],
                     id: ID,
                     constellations: data,
                     flags: flags(),

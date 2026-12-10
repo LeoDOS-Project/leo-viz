@@ -640,7 +640,7 @@ impl Cameras {
             .aoi_generator
             .overlays()
             .into_iter()
-            .map(|(preview, opacity)| (Arc::clone(preview), opacity))
+            .map(|(preview, opacity, _)| (Arc::clone(preview), opacity))
             .collect();
         let tab_index = viewer.active_tab_idx;
         if let Some(cache) = &mut self.cache {

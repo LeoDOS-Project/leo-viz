@@ -3,6 +3,11 @@ use super::{data, generate, preview::Preview};
 use eframe::egui;
 use std::sync::Arc;
 
+pub(super) enum Action {
+    Generate(generate::Settings, data::Input),
+    Compact(Arc<Preview>),
+}
+
 pub(super) struct Source {
     pub kind: &'static str,
     pub name: &'static str,
@@ -19,7 +24,9 @@ pub(super) struct Source {
     inland: f64,
     offshore: f64,
     flow: f64,
-    compactness: f64,
+    max_elongation: f64,
+    outline_variation: f64,
+    forest_adherence: f64,
     latitude: f64,
     tile_edge: f64,
     dataset: data::Input,
@@ -43,7 +50,9 @@ impl Source {
             inland: 2.0,
             offshore: 1.0,
             flow: 10.0,
-            compactness: 0.7,
+            max_elongation: 3.0,
+            outline_variation: 0.7,
+            forest_adherence: 0.8,
             latitude: 70.0,
             tile_edge: 0.1,
             dataset: data::Input::default(),
@@ -54,7 +63,7 @@ impl Source {
         self.dataset.accept_drop(file);
     }
 
-    fn request(&self) -> (generate::Settings, data::Input) {
+    pub(super) fn request(&self) -> (generate::Settings, data::Input) {
         (
             generate::Settings::Environment(generate::Environment {
                 kind: self.kind,
@@ -68,7 +77,9 @@ impl Source {
                 inland: self.inland,
                 offshore: self.offshore,
                 flow: self.flow,
-                compactness: self.compactness,
+                max_elongation: self.max_elongation,
+                outline_variation: self.outline_variation,
+                forest_adherence: self.forest_adherence,
                 latitude: self.latitude,
                 tile_edge: self.tile_edge,
             }),
@@ -76,11 +87,7 @@ impl Source {
         )
     }
 
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        busy: bool,
-    ) -> Option<(generate::Settings, data::Input)> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<Action> {
         let bundled = self.dataset.is_default();
         if bundled && self.kind == "river" {
             self.flow = self.flow.max(10.0);
@@ -91,7 +98,7 @@ impl Source {
             match self.kind {
                 "forest" => {
                     ui.hyperlink_to("ESA WorldCover 2021", "https://esa-worldcover.org/en/data-access");
-                    ui.label("Area-weighted tree-cover locations. Connected patches grow to a sampled area, preferring forested cells.");
+                    ui.label("Area-weighted tree-cover locations. Connected patches grow with varied elongation, lobes and clearings.");
                     if bundled { ui.label("Tree-cover grid: 0.05 degrees"); }
                 }
                 "river" => {
@@ -113,7 +120,15 @@ impl Source {
                     if self.kind == "forest" {
                         ui.label("Average area"); ui.add(egui::DragValue::new(&mut self.mean_area).range(10.0..=100_000.0).speed(100.0).suffix(" km²")); ui.end_row();
                         ui.label("Area range (max/min)"); ui.add(egui::DragValue::new(&mut self.size_ratio).range(1.0..=1000.0).suffix("×")); ui.end_row();
-                        ui.label("Compactness"); ui.add(egui::Slider::new(&mut self.compactness, 0.0..=1.0)); ui.end_row();
+                        ui.label("Elongation");
+                        ui.add(egui::Slider::new(&mut self.max_elongation, 1.0..=10.0).suffix(":1"))
+                            .on_hover_text("Maximum growth aspect ratio. Each AOI samples a ratio from 1 to this limit and a random direction; the final boundary also follows forest cover."); ui.end_row();
+                        ui.label("Outline variation");
+                        ui.add(egui::Slider::new(&mut self.outline_variation, 0.0..=1.0))
+                            .on_hover_text("Broad, coherent variation creates lobes and indentations. Zero gives regular growth before forest cover influences it."); ui.end_row();
+                        ui.label("Forest adherence");
+                        ui.add(egui::Slider::new(&mut self.forest_adherence, 0.0..=1.0))
+                            .on_hover_text("Higher values favour growing through forest and around clearings. Nonforest cells can still connect a monitoring region."); ui.end_row();
                     } else {
                         ui.label("Average path length"); ui.add(egui::DragValue::new(&mut self.mean_length).range(1.0..=1000.0).speed(5.0).suffix(" km")); ui.end_row();
                         ui.label("Length range (max/min)"); ui.add(egui::DragValue::new(&mut self.length_ratio).range(1.0..=100.0).suffix("×")); ui.end_row();
@@ -128,12 +143,13 @@ impl Source {
                     ui.label("Anchor latitude band"); ui.add(egui::DragValue::new(&mut self.latitude).range(1.0..=85.0).prefix("±").suffix("°")); ui.end_row();
                 });
                 ui.small("Sizes are log-uniform; averages are expected values. Overlapping jobs are retained.");
+                ui.small("Stored boundaries are capped at 100 edges per AOI, including holes and separate pieces. Smallest features may be removed to preserve larger features within this budget.");
                 ui.collapsing("Dataset cache and geometry", |ui| {
                     self.dataset.ui(ui);
                     ui.horizontal(|ui| { ui.label("Projected tile edge");
                         ui.add(egui::DragValue::new(&mut self.tile_edge).range(0.05..=10.0).speed(0.05).suffix(" km")); });
                 });
-                if ui.button(format!("Generate {}", self.name.to_lowercase())).clicked() { request = Some(self.request()); }
+                if ui.button(format!("Generate {}", self.name.to_lowercase())).clicked() { let (settings, input) = self.request(); request = Some(Action::Generate(settings, input)); }
             });
             if let Some(preview) = &self.preview {
                 ui.separator();
@@ -142,8 +158,12 @@ impl Source {
                 if let Some(length) = preview.mean_path_length {
                     ui.small(format!("Actual average path {length:.1} km · {} paths ended early at outlets, gaps or closed coastlines", preview.truncated_paths));
                 }
+                preview.complexity_ui(ui);
+                if ui.add_enabled(!busy && preview.max_edges > super::compact::EDGE_LIMIT, egui::Button::new("Simplify loaded AOIs to 100 edges")).on_hover_text("Changes the stored footprint and area. Reassign jobs afterward and use Save in the presets menu to keep the simplified geometry. Existing files and capture checkpoints are unchanged.").clicked() {
+                    request = Some(Action::Compact(Arc::clone(preview)));
+                }
                 ui.checkbox(&mut self.visible, "Show on Earth globes");
-                ui.add(egui::Slider::new(&mut self.opacity, 0.05..=1.0).text("Opacity"));
+                ui.add(egui::Slider::new(&mut self.opacity, 0.05..=1.0).text("Outline opacity"));
                 if ui.button("Clear this overlay").clicked() { self.preview = None; }
             }
         });
@@ -190,6 +210,18 @@ mod tests {
             let _ = frame(&mut panel, vec![]);
             let _ = frame(&mut panel, vec![]);
             let out = frame(&mut panel, vec![]);
+            if index == 0 {
+                for label in ["Elongation", "Outline variation", "Forest adherence"] {
+                    assert!(
+                        out.shapes.iter().any(|s| text(&s.shape, label).is_some()),
+                        "{label} is visible"
+                    );
+                }
+                assert!(!out
+                    .shapes
+                    .iter()
+                    .any(|s| text(&s.shape, "Compactness").is_some()));
+            }
             let label = format!("Generate {}", panel.sources[index].name.to_lowercase());
             let pos = out
                 .shapes

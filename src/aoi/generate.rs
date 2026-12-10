@@ -27,9 +27,12 @@ pub(super) struct Gdp {
     pub hotspot_count: usize,
     pub hotspot_spread: f64,
     pub hotspot_fraction: f64,
+    pub shape: String,
+    pub random_rotation: bool,
+    pub max_aspect: f64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize)]
 pub(super) struct Environment {
     pub kind: &'static str,
     pub count: usize,
@@ -42,7 +45,9 @@ pub(super) struct Environment {
     pub inland: f64,
     pub offshore: f64,
     pub flow: f64,
-    pub compactness: f64,
+    pub max_elongation: f64,
+    pub outline_variation: f64,
+    pub forest_adherence: f64,
     pub latitude: f64,
     pub tile_edge: f64,
 }
@@ -113,7 +118,13 @@ impl Settings {
                 if c.hotspot_count > 10_000 {
                     return Err("Too many AOI hotspots".into());
                 }
-                if bounds(c.mean_area, c.size_ratio)?.0 < Grid::new(0.1).area() {
+                range(c.max_aspect, 1.0, 10.0)?;
+                if !["rectangle", "oriented_rectangle"].contains(&c.shape.as_str()) {
+                    return Err("Unknown GDP AOI shape".into());
+                }
+                if c.shape == "rectangle"
+                    && bounds(c.mean_area, c.size_ratio)?.0 < Grid::new(0.1).area()
+                {
                     return Err("Smallest AOI is below one tile; increase its area or reduce the size ratio".into());
                 }
             }
@@ -130,7 +141,9 @@ impl Settings {
                     (c.inland, 0.1, 50.0),
                     (c.offshore, 0.1, 50.0),
                     (c.flow, 1.0, 1e6),
-                    (c.compactness, 0.0, 1.0),
+                    (c.max_elongation, 1.0, 10.0),
+                    (c.outline_variation, 0.0, 1.0),
+                    (c.forest_adherence, 0.0, 1.0),
                     (c.latitude, 1.0, 85.0),
                     (c.tile_edge, 0.05, 10.0),
                 ] {
@@ -184,7 +197,7 @@ enum Sampler {
     },
     Forest {
         weights: Weights,
-        area: Vec<f64>,
+        area: Arc<Vec<f64>>,
         columns: BTreeMap<usize, Vec<usize>>,
     },
     Network {
@@ -199,6 +212,7 @@ pub(super) struct Job {
     sampler: Sampler,
     locations: ChaCha8Rng,
     shapes: ChaCha8Rng,
+    rotations: ChaCha8Rng,
     grid: Grid,
     pub completed: usize,
     preview: Option<Preview>,
@@ -297,7 +311,7 @@ impl Job {
                     }))?;
                     Sampler::Forest {
                         weights,
-                        area,
+                        area: Arc::new(area),
                         columns: BTreeMap::new(),
                     }
                 }
@@ -317,6 +331,7 @@ impl Job {
             sampler,
             locations: ChaCha8Rng::seed_from_u64(seed ^ 0x3af4_972d_182b_6c05),
             shapes: ChaCha8Rng::seed_from_u64(seed ^ 0x857b_63f0_a291_4ecd),
+            rotations: ChaCha8Rng::seed_from_u64(seed ^ 0x19d3_5a40_e81b_723c),
             grid: Grid::new(edge),
             completed: 0,
             preview,
@@ -324,6 +339,7 @@ impl Job {
     }
 
     // A time budget also keeps the browser event loop responsive during large batches.
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub fn step(&mut self) -> Result<Option<Preview>, String> {
         let start = web_time::Instant::now();
         while self.completed < self.settings.count() {
@@ -337,8 +353,15 @@ impl Job {
         Ok(Some(self.preview.take().unwrap().finish()))
     }
 
+    #[cfg(any(test, target_arch = "wasm32"))]
     fn record(&mut self) -> Result<Record, String> {
-        let (anchor, rects, kind, path) = match (&self.settings, &mut self.sampler) {
+        self.sample()?.build()
+    }
+
+    /// Sampling remains serial so random streams and existing seed outputs stay
+    /// unchanged. Only these small requests are queued; source datasets are shared.
+    fn sample(&mut self) -> Result<Request, String> {
+        let shape = match (&self.settings, &mut self.sampler) {
             (Settings::Gdp(c), Sampler::Demand { weights, parents }) => {
                 let data = if c.uniform {
                     None
@@ -388,14 +411,20 @@ impl Job {
                     )?
                 };
                 let area = draw_size(&mut self.shapes, c.mean_area, c.size_ratio);
-                let aspect = (0.5_f64.ln() + self.shapes.random::<f64>() * 4.0_f64.ln()).exp();
-                let tiles = (area / self.grid.area()).round().max(1.0) as i64;
-                (
+                let aspect = ((2.0 * self.shapes.random::<f64>() - 1.0) * c.max_aspect.ln()).exp();
+                let oriented = c.shape == "oriented_rectangle";
+                let bearing = if oriented {
+                    self.rotations.random::<f64>() * PI
+                } else {
+                    0.0
+                };
+                Shape::Rectangle {
                     anchor,
-                    self.grid.rectangle(anchor, tiles, aspect)?,
-                    "gdp",
-                    None,
-                )
+                    area,
+                    aspect,
+                    oriented,
+                    bearing: if c.random_rotation { bearing } else { 0.0 },
+                }
             }
             (
                 Settings::Environment(c),
@@ -421,16 +450,17 @@ impl Job {
                     90.0 - (row as f64 + 0.5) * step,
                 ];
                 let requested = draw_size(&mut self.shapes, c.mean_area, c.size_ratio);
-                let polygon =
-                    forest_patch(d, c, anchor, (row, col), area, requested, &mut self.shapes)?;
-                let projected = polygon.map_coords(|p| self.grid.project([p.x, p.y], anchor[0]));
-                (anchor, self.grid.cover(&projected)?, "forest", None)
+                Shape::Forest {
+                    settings: c.clone(),
+                    dataset: Arc::clone(self.dataset.as_ref().unwrap()),
+                    areas: Arc::clone(area),
+                    anchor,
+                    cell: (row, col),
+                    requested,
+                    seed: self.shapes.random(),
+                }
             }
             (Settings::Environment(c), Sampler::Network { weights, portions }) => {
-                let network = match self.dataset.as_deref() {
-                    Some(Dataset::River(n) | Dataset::Coast(n)) => n,
-                    _ => unreachable!(),
-                };
                 let index = weights.sample(&mut self.locations);
                 let allowed = &portions[index];
                 let mut distance =
@@ -444,7 +474,151 @@ impl Job {
                     distance -= length;
                 }
                 let requested = draw_size(&mut self.shapes, c.mean_length, c.length_ratio);
-                let path = follow(network, index, offset, requested, c.kind == "coast")?;
+                Shape::Network {
+                    settings: c.clone(),
+                    dataset: Arc::clone(self.dataset.as_ref().unwrap()),
+                    index,
+                    offset,
+                    requested,
+                }
+            }
+            _ => unreachable!(),
+        };
+        Ok(Request {
+            index: self.completed,
+            grid: self.grid,
+            shape,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn run_parallel(
+        mut self,
+        workers: usize,
+        mut progress: impl FnMut(&'static str, usize, usize),
+    ) -> Result<Preview, String> {
+        let total = self.settings.count();
+        let mut requests = Vec::with_capacity(total);
+        progress("Sampling AOI locations", 0, total);
+        while self.completed < total {
+            requests.push(self.sample()?);
+            self.completed += 1;
+            if self.completed % 256 == 0 || self.completed == total {
+                progress("Sampling AOI locations", self.completed, total);
+            }
+        }
+        let prepared = leo_capture::parallel::map(
+            requests,
+            workers,
+            |request| {
+                let index = request.index;
+                Preview::prepare_record(request.build()?, index)
+            },
+            |done, total| progress("Building AOI geometry", done, total),
+        )?;
+        let mut preview = self.preview.take().unwrap();
+        for aoi in prepared {
+            preview.push_prepared(aoi);
+        }
+        progress("Preparing AOI display buffers", total, total);
+        Ok(preview.finish())
+    }
+}
+
+struct Request {
+    index: usize,
+    grid: Grid,
+    shape: Shape,
+}
+enum Shape {
+    Rectangle {
+        anchor: [f64; 2],
+        area: f64,
+        aspect: f64,
+        oriented: bool,
+        bearing: f64,
+    },
+    Forest {
+        settings: Environment,
+        dataset: Arc<Dataset>,
+        areas: Arc<Vec<f64>>,
+        anchor: [f64; 2],
+        cell: (usize, usize),
+        requested: f64,
+        seed: u64,
+    },
+    Network {
+        settings: Environment,
+        dataset: Arc<Dataset>,
+        index: usize,
+        offset: f64,
+        requested: f64,
+    },
+}
+impl Request {
+    fn build(self) -> Result<Record, String> {
+        let Self { index, grid, shape } = self;
+        let (anchor, rects, kind, path) = match shape {
+            Shape::Rectangle {
+                anchor,
+                area,
+                aspect,
+                oriented,
+                bearing,
+            } => {
+                if oriented {
+                    return Ok(Record {
+                        reduction: None,
+                        id: format!("aoi-{index:08}"),
+                        anchor_lon: anchor[0],
+                        anchor_lat: anchor[1],
+                        area_km2: area,
+                        geometry: geometry::oriented_rectangle(anchor, area, aspect, bearing)?,
+                        source_kind: "gdp".into(),
+                        path_length_km: None,
+                        path_truncated: false,
+                    });
+                }
+                let tiles = (area / grid.area()).round().max(1.0) as i64;
+                (anchor, grid.rectangle(anchor, tiles, aspect)?, "gdp", None)
+            }
+            Shape::Forest {
+                settings,
+                dataset,
+                areas,
+                anchor,
+                cell,
+                requested,
+                seed,
+            } => {
+                let Dataset::Forest(d) = dataset.as_ref() else {
+                    unreachable!()
+                };
+                let mut morphology = ChaCha8Rng::seed_from_u64(seed);
+                let polygon = forest_patch(
+                    d,
+                    &settings,
+                    anchor,
+                    cell,
+                    &areas,
+                    requested,
+                    &mut morphology,
+                )?;
+                let projected = polygon.map_coords(|p| grid.project([p.x, p.y], anchor[0]));
+                (anchor, grid.cover(&projected)?, "forest", None)
+            }
+            Shape::Network {
+                settings: c,
+                dataset,
+                index: network_index,
+                offset,
+                requested,
+            } => {
+                let network = match dataset.as_ref() {
+                    Dataset::River(n) | Dataset::Coast(n) => n,
+                    _ => unreachable!(),
+                };
+                let path = follow(network, network_index, offset, requested, c.kind == "coast")?;
                 let length: f64 = path
                     .windows(2)
                     .map(|w| geometry::distance(w[0], w[1]))
@@ -457,31 +631,29 @@ impl Job {
                 } else {
                     line.buffer(c.buffer)
                 };
-                let projected = footprint.map_coords(|p| {
-                    self.grid
-                        .project(geometry::geographic(p, anchor), anchor[0])
-                });
+                let projected = footprint
+                    .map_coords(|p| grid.project(geometry::geographic(p, anchor), anchor[0]));
                 (
                     anchor,
-                    self.grid.cover(&projected)?,
+                    grid.cover(&projected)?,
                     c.kind,
                     Some((length, length < requested * 0.99)),
                 )
             }
-            _ => unreachable!(),
         };
         let area = rects
             .iter()
             .map(|r| (r.width * r.height) as f64)
             .sum::<f64>()
-            * self.grid.area();
+            * grid.area();
         let prefix = if kind == "gdp" { "aoi" } else { kind };
-        Ok(Record {
-            id: format!("{prefix}-{:08}", self.completed),
+        super::compact::record(Record {
+            reduction: None,
+            id: format!("{prefix}-{:08}", index),
             anchor_lon: anchor[0],
             anchor_lat: anchor[1],
             area_km2: area,
-            geometry: self.grid.geometry(&rects),
+            geometry: grid.geometry(&rects),
             source_kind: kind.into(),
             path_length_km: path.map(|p| p.0),
             path_truncated: path.is_some_and(|p| p.1),
@@ -538,6 +710,19 @@ fn forest_patch(
     let dy = RADIUS * step.to_radians();
     let dx = dy * anchor[1].to_radians().cos();
     let radius = (requested / PI).sqrt().max(dy);
+    let stretch = (rng.random::<f64>() * c.max_elongation.ln() * 0.5).exp();
+    let (sine, cosine) = (rng.random::<f64>() * PI).sin_cos();
+    let strength = c.outline_variation * rng.random_range(0.65..1.0);
+    let waves: [(f64, f64, f64); 6] = std::array::from_fn(|_| {
+        let angle = rng.random::<f64>() * 2.0 * PI;
+        let frequency = rng.random_range(2.0..6.0);
+        (
+            frequency * angle.cos(),
+            frequency * angle.sin(),
+            rng.random::<f64>() * 2.0 * PI,
+        )
+    });
+    let nonforest_penalty = 3.0 * c.forest_adherence / (1.0 - 0.7 * c.forest_adherence);
     let mut pending = BinaryHeap::from([Candidate {
         priority: 0.0,
         row,
@@ -568,20 +753,34 @@ fn forest_patch(
             }
             let east = (xx as i64 - col as i64 + d.columns as i64 / 2).rem_euclid(d.columns as i64)
                 - d.columns as i64 / 2;
-            let distance = (east as f64 * dx).hypot((yy - row as i64) as f64 * dy) / radius;
+            let east = east as f64 * dx;
+            let north = (row as i64 - yy) as f64 * dy;
+            let u = (east * cosine + north * sine) / (radius * stretch);
+            let v = (-east * sine + north * cosine) * stretch / radius;
+            if u.hypot(v) > 4.0 {
+                continue;
+            }
+            let noise = waves
+                .iter()
+                .map(|(x, y, phase)| (x * u + y * v + phase).sin())
+                .sum::<f64>()
+                / 3.0_f64.sqrt();
             let penalty = if data::bit(&d.mask, yy as usize * d.columns + xx) {
                 0.0
             } else {
-                2.0 + 8.0 * (1.0 - c.compactness)
+                nonforest_penalty
             };
             pending.push(Candidate {
-                priority: distance * (1.0 + 3.0 * c.compactness)
-                    + penalty
-                    + rng.random::<f64>() * 0.3,
+                priority: u.hypot(v) * (strength * noise.clamp(-1.5, 1.5)).exp() + penalty,
                 row: yy as usize,
                 col: xx,
             });
         }
+    }
+    if area < requested {
+        return Err(
+            "Forest growth exhausted its bounded region before reaching the target area".into(),
+        );
     }
     let mut pieces = Vec::new();
     for (y, mut xs) in selected {
@@ -606,14 +805,7 @@ fn forest_patch(
         }
     }
     let patch = unary_union(&pieces);
-    let filled = MultiPolygon(
-        patch
-            .0
-            .into_iter()
-            .map(|p| Polygon::new(p.exterior().clone(), vec![]))
-            .collect(),
-    );
-    Ok(filled.map_coords(|p| Coord {
+    Ok(patch.map_coords(|p| Coord {
         x: p.x * step - 180.0,
         y: 90.0 - p.y * step,
     }))
@@ -765,6 +957,9 @@ mod tests {
             hotspot_count: 0,
             hotspot_spread: 100.0,
             hotspot_fraction: 0.4,
+            shape: "rectangle".into(),
+            random_rotation: true,
+            max_aspect: 2.0,
         }
     }
     fn environment(kind: &'static str) -> Environment {
@@ -780,7 +975,9 @@ mod tests {
             inland: 2.0,
             offshore: 1.0,
             flow: 10.0,
-            compactness: 0.7,
+            max_elongation: 3.0,
+            outline_variation: 0.7,
+            forest_adherence: 0.8,
             latitude: 70.0,
             tile_edge: 0.1,
         }
@@ -792,6 +989,208 @@ mod tests {
                 return p;
             }
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_workers_preserve_seeded_geometry_metadata_and_render_buffers() {
+        let mut cases = vec![];
+        for shape in ["rectangle", "oriented_rectangle"] {
+            cases.push((
+                Settings::Gdp(Gdp {
+                    count: 24,
+                    hotspot_count: 4,
+                    shape: shape.into(),
+                    ..gdp()
+                }),
+                None,
+            ));
+        }
+        for kind in ["forest", "river", "coast"] {
+            let dataset =
+                Arc::new(Dataset::decode(data::fixture(kind).bytes.as_ref().unwrap()).unwrap());
+            cases.push((
+                Settings::Environment(Environment {
+                    count: 12,
+                    ..environment(kind)
+                }),
+                Some(dataset),
+            ));
+        }
+        for (settings, dataset) in cases {
+            let serial = run(settings.clone(), dataset.clone());
+            for workers in [1, 2, 4] {
+                let mut progress = Vec::new();
+                let parallel = Job::new(settings.clone(), dataset.clone())
+                    .unwrap()
+                    .run_parallel(workers, |stage, done, total| {
+                        if stage == "Building AOI geometry" {
+                            progress.push(done);
+                        }
+                        assert_eq!(total, settings.count());
+                    })
+                    .unwrap();
+                assert_eq!(serial.aois, parallel.aois);
+                assert_eq!(serial.mean_area, parallel.mean_area);
+                assert_eq!(serial.mean_path_length, parallel.mean_path_length);
+                assert_eq!(serial.original_edges, parallel.original_edges);
+                for i in 0..serial.count {
+                    assert_eq!(
+                        serde_json::to_vec(&serial.record(i)).unwrap(),
+                        serde_json::to_vec(&parallel.record(i)).unwrap()
+                    );
+                }
+                let (a, b) = (serial.gpu_geometry(), parallel.gpu_geometry());
+                assert_eq!(
+                    bytemuck::cast_slice::<_, u8>(&a.segments),
+                    bytemuck::cast_slice::<_, u8>(&b.segments)
+                );
+                assert_eq!(
+                    bytemuck::cast_slice::<_, u8>(&a.triangles),
+                    bytemuck::cast_slice::<_, u8>(&b.triangles)
+                );
+                assert_eq!(
+                    bytemuck::cast_slice::<_, u8>(&a.dots),
+                    bytemuck::cast_slice::<_, u8>(&b.dots)
+                );
+                assert_eq!(progress.first(), Some(&0));
+                assert_eq!(progress.last(), Some(&serial.count));
+                assert!(progress.windows(2).all(|w| w[0] <= w[1]));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "CPU scaling benchmark with bundled datasets; generates in memory"]
+    fn benchmark_parallel_generation() {
+        let mut cases = vec![(
+            Settings::Gdp(Gdp {
+                count: 2000,
+                shape: "oriented_rectangle".into(),
+                ..gdp()
+            }),
+            None,
+        )];
+        for kind in ["forest", "river", "coast"] {
+            cases.push((
+                Settings::Environment(Environment {
+                    count: 128,
+                    ..environment(kind)
+                }),
+                Some(data::load(&data::Input::default(), kind).unwrap()),
+            ));
+        }
+        for (settings, dataset) in cases {
+            let mut reference = None;
+            for workers in [1, leo_capture::parallel::worker_count(settings.count())] {
+                let start = std::time::Instant::now();
+                let preview = Job::new(settings.clone(), dataset.clone())
+                    .unwrap()
+                    .run_parallel(workers, |_, _, _| {})
+                    .unwrap();
+                eprintln!(
+                    "{} {} AOIs · {workers} workers: {:?}",
+                    settings.count(),
+                    settings.source_kind(),
+                    start.elapsed()
+                );
+                if let Some(original) = &reference {
+                    assert_eq!(original, &preview.aois);
+                }
+                reference = Some(preview.aois);
+            }
+        }
+    }
+    #[test]
+    fn oriented_rotation_preserves_locations_sizes_and_seeded_prefix() {
+        let settings = Gdp {
+            count: 40,
+            shape: "oriented_rectangle".into(),
+            max_aspect: 3.0,
+            ..gdp()
+        };
+        let a = run(Settings::Gdp(settings.clone()), None);
+        let b = run(
+            Settings::Gdp(Gdp {
+                count: 50,
+                ..settings.clone()
+            }),
+            None,
+        );
+        let aligned = run(
+            Settings::Gdp(Gdp {
+                random_rotation: false,
+                ..settings
+            }),
+            None,
+        );
+        for ((a, b), aligned) in a.aois.iter().zip(&b.aois).zip(&aligned.aois) {
+            assert_eq!(a.geometry_hash, b.geometry_hash);
+            assert_eq!(
+                (a.longitude, a.latitude, a.area_km2),
+                (aligned.longitude, aligned.latitude, aligned.area_km2)
+            );
+            assert_ne!(a.geometry_hash, aligned.geometry_hash);
+        }
+    }
+
+    #[test]
+    fn forest_shape_controls_preserve_clearings_and_connected_area() {
+        use geo::{Area, ConvexHull, Validation};
+        let mut forest = data::Forest {
+            rows: 1800,
+            columns: 3600,
+            mask: vec![255; 1800 * 3600 / 8],
+        };
+        for y in 897..903 {
+            for x in 1805..1811 {
+                let index = y * forest.columns + x;
+                forest.mask[index / 8] &= !(1 << (index % 8));
+            }
+        }
+        let step = 0.1_f64;
+        let areas: Vec<_> = (0..forest.rows)
+            .map(|r| {
+                RADIUS.powi(2)
+                    * step.to_radians()
+                    * ((90.0 - r as f64 * step).to_radians().sin()
+                        - (90.0 - (r + 1) as f64 * step).to_radians().sin())
+            })
+            .collect();
+        let settings = Environment {
+            max_elongation: 1.0,
+            outline_variation: 0.0,
+            forest_adherence: 1.0,
+            ..environment("forest")
+        };
+        let sample = |settings: &Environment| {
+            forest_patch(
+                &forest,
+                settings,
+                [0.05, -0.05],
+                (900, 1800),
+                &areas,
+                100_000.0,
+                &mut ChaCha8Rng::seed_from_u64(42),
+            )
+            .unwrap()
+        };
+        let regular = sample(&settings);
+        assert_eq!(regular.0.len(), 1);
+        assert!(regular.is_valid());
+        assert!(
+            !regular.0[0].interiors().is_empty(),
+            "nonforest clearings must be retained"
+        );
+        let varied = sample(&Environment {
+            outline_variation: 1.0,
+            max_elongation: 4.0,
+            ..settings
+        });
+        assert_eq!(varied.0.len(), 1);
+        assert!(varied.is_valid());
+        assert_ne!(varied, regular);
+        assert!(varied.unsigned_area() / varied.convex_hull().unsigned_area() < 0.9);
+        assert!((varied.unsigned_area() / regular.unsigned_area() - 1.0).abs() < 0.01);
     }
     #[test]
     fn gdp_generation_is_seeded_and_keeps_area_bounds() {
@@ -856,6 +1255,7 @@ mod tests {
             let data = Arc::new(Dataset::decode(input.bytes.as_ref().unwrap()).unwrap());
             let result = run(Settings::Environment(environment(kind)), Some(data));
             assert_eq!(result.count, 5);
+            assert!(result.max_edges <= super::super::compact::EDGE_LIMIT);
             assert!(result
                 .aois
                 .iter()

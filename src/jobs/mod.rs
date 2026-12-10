@@ -1,7 +1,9 @@
 //! Job configuration and steady averages, separate from infrastructure scheduling.
+mod capture_ui;
+mod capture_worker;
 pub(crate) mod model;
-#[cfg(any(test, not(target_arch = "wasm32")))]
-mod storage;
+mod worker;
+mod satisfiability;
 
 use crate::aoi::preview::{Hit, Preview};
 use eframe::egui;
@@ -23,12 +25,30 @@ pub(crate) struct Panel {
     capture: Option<CaptureProfile>,
     report: Option<Result<(Totals, [Totals; 3]), String>>,
     #[cfg(not(target_arch = "wasm32"))]
-    path: String,
+    restored_capture: Option<CaptureProfile>,
     message: Option<String>,
+    revision: u64,
+    baseline: capture_ui::Panel,
+    satisfiability: satisfiability::Panel,
+    timing: Option<(u64, model::TimingSummary)>,
+    assignment: Option<Assignment>,
+}
+struct Assignment {
+    rx: std::sync::mpsc::Receiver<worker::Event>,
+    generator: Generator,
+    revision: u64,
+    completed: usize,
+    total: usize,
+    workers: usize,
 }
 impl Default for Panel {
     fn default() -> Self {
         Self {
+            revision: 0,
+            baseline: capture_ui::Panel::default(),
+            satisfiability: satisfiability::Panel::default(),
+            timing: None,
+            assignment: None,
             config: Generator::default(),
             applied: None,
             jobs: Vec::new(),
@@ -42,10 +62,7 @@ impl Default for Panel {
             capture: None,
             report: None,
             #[cfg(not(target_arch = "wasm32"))]
-            path: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("assets/jobs/default-workload.json.gz")
-                .to_string_lossy()
-                .into_owned(),
+            restored_capture: None,
             message: None,
         }
     }
@@ -67,7 +84,7 @@ fn duration(hours: f64) -> String {
         format!("{hours:.2} hours")
     }
 }
-fn layers_match(jobs: &[Job], layers: &[Arc<Preview>]) -> bool {
+pub(crate) fn layers_match(jobs: &[Job], layers: &[Arc<Preview>]) -> bool {
     let regions: HashMap<_, _> = layers
         .iter()
         .flat_map(|p| &p.aois)
@@ -79,6 +96,61 @@ fn layers_match(jobs: &[Job], layers: &[Arc<Preview>]) -> bool {
             .all(|j| regions.get(&j.aoi.key()) == Some(&&j.aoi))
 }
 impl Panel {
+    pub(crate) fn assigning(&self) -> bool {
+        self.assignment.is_some()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn saved_workload(
+        &self,
+        layers: &[Arc<Preview>],
+        capture: CaptureProfile,
+    ) -> Result<Option<leo_capture::storage::Document>, String> {
+        if self.assigning() {
+            return Err("Wait for job assignment to finish before saving.".into());
+        }
+        if self.jobs.is_empty() {
+            return Ok(None);
+        }
+        if !layers_match(&self.jobs, layers) {
+            return Err("Assigned jobs no longer match the AOIs. Reassign jobs before saving.".into());
+        }
+        Ok(Some(leo_capture::storage::Document {
+            schema_version: 3,
+            generator: self.applied.clone().ok_or("Missing assigned job settings")?,
+            capture,
+            jobs: self.jobs.clone(),
+        }))
+    }
+
+    /// Installation follows validation of the entire preset on the file worker.
+    /// Existing capture sessions keep their immutable input snapshot.
+    pub(crate) fn restore_workload(&mut self, document: Option<leo_capture::storage::Document>) {
+        self.hits.clear();
+        self.selected = None;
+        self.edit = None;
+        self.message = None;
+        self.timing = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.restored_capture = document.as_ref().map(|d| d.capture);
+        }
+        if let Some(document) = document {
+            self.config = document.generator.clone();
+            self.install(document.jobs, document.generator);
+        } else {
+            self.install(Vec::new(), self.config.clone());
+            self.applied = None;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn apply_restored_capture(&mut self, capture: &mut CaptureProfile) {
+        if let Some(saved) = self.restored_capture.take() {
+            *capture = saved;
+        }
+    }
+
     pub fn selected(&self) -> Option<(&Arc<Preview>, usize)> {
         self.selected.as_ref().map(|hit| (&hit.preview, hit.index))
     }
@@ -113,6 +185,7 @@ impl Panel {
         {
             return;
         }
+        self.revision += 1;
         self.layers = layers.to_vec();
         self.compatible = self.jobs.is_empty() || layers_match(&self.jobs, layers);
         self.hits
@@ -126,6 +199,7 @@ impl Panel {
             self.edit = None;
         }
     }
+    #[cfg(test)]
     fn assign(&mut self) -> Result<(), String> {
         let jobs = self
             .config
@@ -136,7 +210,68 @@ impl Panel {
         self.install(jobs, self.config.clone());
         Ok(())
     }
+    fn start_assignment(&mut self, ctx: &egui::Context) {
+        if self.assignment.is_some() {
+            return;
+        }
+        let total = self.layers.iter().map(|p| p.count).sum();
+        self.assignment = Some(Assignment {
+            rx: worker::start(self.config.clone(), self.layers.clone(), ctx.clone()),
+            generator: self.config.clone(),
+            revision: self.revision,
+            completed: 0,
+            total,
+            workers: leo_capture::parallel::worker_count(total),
+        });
+        self.message = None;
+    }
+    pub(crate) fn poll(&mut self, ctx: &egui::Context, layers: &[Arc<Preview>]) {
+        use std::sync::mpsc::TryRecvError;
+        self.sync(layers);
+        loop {
+            let Some(pending) = &mut self.assignment else {
+                return;
+            };
+            match pending.rx.try_recv() {
+                Ok(worker::Event::Progress(done)) => pending.completed = done,
+                Ok(worker::Event::Finished(result)) => {
+                    let pending = self.assignment.take().unwrap();
+                    self.message = Some(if pending.revision != self.revision {
+                        "AOIs or jobs changed during assignment. Assign again to use the current state.".into()
+                    } else {
+                        match result {
+                            Ok(jobs) if !jobs.is_empty() => {
+                                let message = format!(
+                                    "Assigned {} jobs with seed {} · {} CPU workers.",
+                                    jobs.len(),
+                                    pending.generator.seed,
+                                    pending.workers
+                                );
+                                self.install(jobs, pending.generator);
+                                message
+                            }
+                            Ok(_) => "Load or generate AOIs first.".into(),
+                            Err(error) => error,
+                        }
+                    });
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.assignment = None;
+                    self.message =
+                        Some("Job assignment worker stopped. Previous jobs were preserved.".into());
+                    return;
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    return;
+                }
+            }
+        }
+    }
     fn install(&mut self, jobs: Vec<Job>, generator: Generator) {
+        self.assignment = None;
+        self.revision += 1;
         self.jobs = jobs;
         self.lookup = self
             .jobs
@@ -148,6 +283,12 @@ impl Panel {
         self.report = None;
         self.compatible = true;
         self.reset_edit();
+    }
+    fn regenerate_timing(&mut self) -> Result<(), String> {
+        self.config.regenerate_timing(&mut self.jobs)?;
+        self.revision += 1;
+        self.reset_edit();
+        Ok(())
     }
     fn report(&mut self, capture: CaptureProfile) -> Result<(Totals, [Totals; 3]), String> {
         if self.capture != Some(capture) || self.report.is_none() {
@@ -162,7 +303,9 @@ impl Panel {
         layers: Vec<Arc<Preview>>,
         capture: &mut CaptureProfile,
     ) {
-        self.sync(&layers);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_restored_capture(capture);
+        self.poll(ui.ctx(), &layers);
         let reveal = std::mem::take(&mut self.reveal);
         egui::CollapsingHeader::new("Jobs")
             .id_salt("sidebar-jobs").default_open(true).open(reveal.then_some(true)).show(ui, |ui| {
@@ -170,8 +313,13 @@ impl Panel {
                 if reveal { intro.scroll_to_me(Some(egui::Align::TOP)); }
                 ui.small("One job per loaded AOI. Overlaps count separately; overlay visibility does not change demand.");
                 ui.label("Click an AOI on the Earth globe to inspect its job.");
+                if let Some(pending) = &self.assignment {
+                    ui.label(format!("Assigning jobs · {} CPU workers", pending.workers));
+                    ui.add(egui::ProgressBar::new(pending.completed as f32 / pending.total.max(1) as f32)
+                        .text(format!("{} / {} jobs", pending.completed, pending.total)));
+                }
                 if !self.compatible {
-                    ui.colored_label(egui::Color32::YELLOW, "AOIs changed. Assign jobs again, or load a workload matching these AOIs.");
+                    ui.colored_label(egui::Color32::YELLOW, "AOIs changed. Assign jobs again, or load a saved preset with its jobs.");
                 }
                 self.inspector(ui, *capture);
                 if !self.jobs.is_empty() && self.compatible {
@@ -182,22 +330,24 @@ impl Panel {
                 ui.separator();
                 egui::CollapsingHeader::new(format!("Job generator · {count} loaded AOIs"))
                     .id_salt("job-generator").default_open(self.jobs.is_empty()).show(ui, |ui| {
-                        self.generator_ui(ui);
-                        let validation = self.config.validate();
+                        let busy = self.assignment.is_some();
+                        ui.add_enabled_ui(!busy, |ui| self.generator_ui(ui));
+                        let validation = self.config.validate_generation();
                         if let Err(error) = &validation { ui.colored_label(egui::Color32::LIGHT_RED, error); }
-                        if ui.add_enabled(count > 0 && validation.is_ok(), egui::Button::new(
+                        if ui.add_enabled(!busy && count > 0 && validation.is_ok(), egui::Button::new(
                             if self.jobs.is_empty() { "Assign jobs to AOIs" } else { "Reassign all jobs" })).clicked() {
-                            self.message = match self.assign() {
-                                Ok(()) => Some(format!("Assigned {} jobs with seed {}.", self.jobs.len(), self.config.seed)),
-                                Err(error) => Some(error),
-                            };
+                            self.start_assignment(ui.ctx());
                         }
                         if self.applied.as_ref().is_some_and(|applied| applied != &self.config) {
                             ui.small("Generator changes apply when you reassign. Existing jobs and totals are unchanged.");
                         }
+                        if ui.add_enabled(!busy && self.compatible && !self.jobs.is_empty(), egui::Button::new("Regenerate capture timing")).on_hover_text("Apply the cadence-aware illumination rule and redraw solar preferences using this seed and acquisition settings. Keeps AOIs, cadences, priorities, fulfilment modes, pipelines and output sizes. Existing capture sessions are unchanged.").clicked() {
+                            self.message = Some(match self.regenerate_timing() {
+                                Ok(()) => "Regenerated capture timing. Save the preset and start a new capture run to use it; checkpoints retain their original jobs.".into(),
+                                Err(e) => e,
+                            });
+                        }
                     });
-                #[cfg(not(target_arch = "wasm32"))]
-                self.storage_ui(ui, capture);
                 if let Some(message) = &self.message { ui.small(message); }
                 ui.collapsing("Calculation assumptions", |ui| {
                     ui.label("Input is new useful imagery over each AOI, using the Data pane's channels, resolution, packed encoding and compression. It excludes unused swath pixels and repeated reads of history.");
@@ -223,6 +373,7 @@ impl Panel {
                 ui.end_row();
             }
         });
+        capture_ui::generator_controls(ui, &mut self.config.acquisition);
         ui.label("Joint cadence and window profiles");
         for (i, profile) in self.config.temporal.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
@@ -245,12 +396,21 @@ impl Panel {
                     ui.add(egui::DragValue::new(&mut profile.samples).range(2..=100_000));
                 });
                 ui.small(format!(
-                    "Full-window span: {}",
-                    duration(f64::from(profile.samples.saturating_sub(1)) * profile.cadence_hours)
+                    "Full-window span: {} · {}",
+                    duration(f64::from(profile.samples.saturating_sub(1)) * profile.cadence_hours),
+                    model::Illumination::for_cadence(profile.cadence_hours).label()
                 ));
             });
         }
         ui.small("Map jobs use the selected cadence with one sample and no history.");
+        if ui
+            .button("Reset cadence profiles to 2-hour / daily / weekly / monthly defaults")
+            .clicked()
+        {
+            let defaults = Generator::default();
+            self.config.temporal = defaults.temporal;
+            self.config.bounds = defaults.bounds;
+        }
         ui.collapsing("Global cadence and history bounds", |ui| {
             let b = &mut self.config.bounds;
             for (label, lo, hi) in [
@@ -296,6 +456,22 @@ impl Panel {
             }
         };
         ui.strong(format!("Workload total · {} jobs", total.count));
+        if self
+            .timing
+            .as_ref()
+            .is_none_or(|(revision, _)| *revision != self.revision)
+        {
+            self.timing = Some((self.revision, model::TimingSummary::new(&self.jobs)));
+        }
+        let timing = &self.timing.as_ref().unwrap().1;
+        ui.label(format!(
+            "Capture timing: {} any-time · {} daylight",
+            timing.any_time, timing.daylight
+        ));
+        if timing.invalid > 0 {
+            ui.colored_label(egui::Color32::YELLOW, format!("{} jobs have incompatible timing. Use ‘Regenerate capture timing’ in the Job generator before starting a new run.", timing.invalid));
+        }
+        ui.small("Timing policy is checked separately from constellation coverage. Feasibility is measured by the capture baseline over the chosen dates and horizon.");
         egui::Grid::new("workload-totals")
             .num_columns(2)
             .striped(true)
@@ -421,7 +597,8 @@ impl Panel {
                 output_control(ui, "Window output", &mut job.window_bytes_per_km2);
             }
         });
-        let result = job.estimate(capture).and_then(|e| if bounds.contains(job.cadence_hours, job.samples) { Ok(e) }
+        capture_ui::job_controls(ui, &mut job.acquisition, job.cadence_hours);
+        let result = job.acquisition.validate_timing(job.cadence_hours).and_then(|()| job.estimate(capture)).and_then(|e| if bounds.contains(job.cadence_hours, job.samples) { Ok(e) }
             else { Err("This cadence/window combination is outside the applied global bounds. Adjust it to apply the edit.".into()) });
         let estimate = match result {
             Ok(estimate) => estimate,
@@ -432,6 +609,7 @@ impl Panel {
         };
         if *job != old {
             let index = self.lookup[&job.aoi.key()];
+            self.revision += 1;
             self.jobs[index] = job.clone();
             self.report = None;
         }
@@ -469,35 +647,6 @@ impl Panel {
             "Cadence applies throughout the AOI; its parts need not be acquired simultaneously.",
         );
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn storage_ui(&mut self, ui: &mut egui::Ui, capture: &mut CaptureProfile) {
-        ui.collapsing("Save / load workload", |ui| {
-            ui.label("Compressed job file (.json.gz)");
-            ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY));
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!self.jobs.is_empty() && self.compatible, egui::Button::new("Save workload")).clicked() {
-                    let document = storage::Document { schema_version: 1, generator: self.applied.clone().unwrap(), capture: *capture, jobs: self.jobs.clone() };
-                    self.message = Some(match document.save(std::path::Path::new(&self.path)) {
-                        Ok(()) => format!("Saved {} job configurations.", self.jobs.len()), Err(error) => format!("Could not save: {error}"),
-                    });
-                }
-                if ui.button("Load workload").clicked() {
-                    let result = std::fs::read(&self.path).map_err(|e| e.to_string()).and_then(|bytes| storage::Document::decode(&bytes));
-                    self.message = Some(match result {
-                        Ok(document) if layers_match(&document.jobs, &self.layers) => {
-                            *capture = document.capture;
-                            self.config = document.generator.clone();
-                            self.install(document.jobs, document.generator);
-                            format!("Loaded {} jobs and their shared image settings.", self.jobs.len())
-                        }
-                        Ok(_) => "AOIs do not match this workload. Load the same AOI datasets first.".into(),
-                        Err(error) => format!("Could not load: {error}"),
-                    });
-                }
-            });
-            ui.small("Saves assignments, seed, parameters and shared image settings. References existing AOI geometry; loading verifies IDs and shapes. Load restores Data settings.");
-        });
-    }
 }
 fn output_control(ui: &mut egui::Ui, label: &str, value: &mut f64) {
     ui.horizontal_wrapped(|ui| {
@@ -519,6 +668,40 @@ fn metric(ui: &mut egui::Ui, label: &str, value: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn finish_assignment(panel: &mut Panel, ctx: &egui::Context) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while panel.assignment.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            panel.poll(ctx, &panel.layers.clone());
+        }
+        assert!(panel.assignment.is_none(), "assignment worker timed out");
+    }
+    #[test]
+    fn assignment_preserves_existing_jobs_on_failure_or_changed_inputs() {
+        let mut panel = Panel::default();
+        let ctx = egui::Context::default();
+        let p = preview();
+        panel.sync(&[Arc::clone(&p)]);
+        panel.assign().unwrap();
+        let previous = panel.jobs.clone();
+        panel.config.seed += 1;
+        panel.start_assignment(&ctx);
+        panel.sync(&[]);
+        finish_assignment(&mut panel, &ctx);
+        assert_eq!(panel.jobs, previous);
+        assert!(panel
+            .message
+            .as_ref()
+            .unwrap()
+            .contains("changed during assignment"));
+
+        // Duplicate IDs in separate layers must be checked across the entire input.
+        panel.sync(&[Arc::clone(&p), p]);
+        panel.start_assignment(&ctx);
+        finish_assignment(&mut panel, &ctx);
+        assert_eq!(panel.jobs, previous);
+        assert!(panel.message.as_ref().unwrap().contains("unique"));
+    }
     fn preview() -> Arc<Preview> {
         Arc::new(Preview::from_json(br#"{"schema_version":1,"config":{"seed":42,"count":1},"aois":[{"id":"a","area_km2":100,"anchor_lon":-90,"anchor_lat":0,"geometry":{"type":"Polygon","coordinates":[[[-91,-1],[-89,-1],[-89,1],[-91,1],[-91,-1]]]}}]}"#).unwrap())
     }
@@ -572,6 +755,7 @@ mod tests {
                 ],
             );
         }
+        finish_assignment(&mut panel, &ctx);
         assert_eq!(panel.jobs.len(), 1);
         assert_eq!(panel.report(capture).unwrap().0.count, 1);
     }
@@ -581,9 +765,11 @@ mod tests {
     fn workload_50k_roundtrip_and_cached_summary() {
         use std::io::Read;
         let mut json = Vec::new();
-        flate2::read::GzDecoder::new(&include_bytes!("../../assets/aois/default-jobs.json.gz")[..])
-            .read_to_end(&mut json)
-            .unwrap();
+        flate2::read::GzDecoder::new(
+            &include_bytes!("../../assets/aois/default-jobs-oriented.json.gz")[..],
+        )
+        .read_to_end(&mut json)
+        .unwrap();
         let preview = Arc::new(Preview::from_json(&json).unwrap());
         let mut panel = Panel::default();
         panel.sync(&[preview.clone()]);
@@ -601,14 +787,14 @@ mod tests {
             assert_eq!(panel.report(capture).unwrap(), report);
         }
         let cached_time = start.elapsed();
-        let document = storage::Document {
-            schema_version: 1,
+        let document = leo_capture::storage::Document {
+            schema_version: 2,
             generator: panel.applied.clone().unwrap(),
             capture,
             jobs: panel.jobs.clone(),
         };
         let encoded = document.encode().unwrap();
-        let loaded = storage::Document::decode(&encoded).unwrap();
+        let loaded = leo_capture::storage::Document::decode(&encoded).unwrap();
         assert!(layers_match(&loaded.jobs, &[preview]));
         assert_eq!(model::totals(&loaded.jobs, loaded.capture).unwrap(), report);
         eprintln!("50k jobs: assignment {assign_time:?}; summary {summary_time:?}; 1000 cached summaries {cached_time:?}; compressed {} bytes", encoded.len());
@@ -639,6 +825,30 @@ mod tests {
         assert!(panel.compatible); // Same geometry reloaded.
         panel.sync(&[]);
         assert!(!panel.compatible); // Stale totals must be hidden.
+    }
+    #[test]
+    fn repair_loaded_workload_updates_revision_without_changing_demand() {
+        let mut panel = Panel::default();
+        panel.sync(&[preview()]);
+        panel.assign().unwrap();
+        panel.jobs[0].cadence_hours = 2.0;
+        panel.jobs[0].samples = if panel.jobs[0].pipeline.has_window() {
+            13
+        } else {
+            1
+        };
+        panel.jobs[0].acquisition = model::Acquisition::default();
+        assert_eq!(model::TimingSummary::new(&panel.jobs).invalid, 1);
+        let before = panel.report(CaptureProfile::default()).unwrap();
+        let revision = panel.revision;
+        panel.regenerate_timing().unwrap();
+        assert!(panel.revision > revision);
+        assert_eq!(model::TimingSummary::new(&panel.jobs).invalid, 0);
+        assert_eq!(
+            panel.jobs[0].acquisition.illumination,
+            model::Illumination::AnyTime
+        );
+        assert_eq!(panel.report(CaptureProfile::default()).unwrap(), before);
     }
     #[test]
     fn inspector_selects_generated_job_and_renders_steady_metrics() {

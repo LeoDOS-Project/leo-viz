@@ -161,6 +161,20 @@ pub(crate) fn orbit_groups(p: &PlanetConfig) -> Result<Vec<(String, Vec<Orbit>)>
     Ok(result)
 }
 
+/// Freeze the same visible orbit selection for capture and feasibility checks.
+pub(crate) fn capture_satellites(p: &PlanetConfig) -> Result<Vec<leo_capture::session::Satellite>, String> {
+    use leo_capture::session::{Orbit as CaptureOrbit, Satellite};
+    Ok(orbit_groups(p)?.into_iter().flat_map(|(name, orbits)| {
+        orbits.into_iter().enumerate().map(move |(i, orbit)| {
+            let (label, orbit) = match orbit {
+                Orbit::Analytical(elements) => (format!("Satellite {}", i + 1), CaptureOrbit::Analytical { elements }),
+                Orbit::Tle(t) => (format!("{} ({})", t.name, t.norad_id), CaptureOrbit::Sgp4 { constants: t.constants, epoch_minutes: t.epoch_minutes }),
+            };
+            Satellite { name: label, constellation: name.clone(), orbit }
+        })
+    }).collect())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Options {
     days: f64,
@@ -346,7 +360,7 @@ fn duration_text(seconds: f64) -> String {
 fn results_ui(ui: &mut egui::Ui, report: &Report) {
     let start = DateTime::from_timestamp(report.start_unix as i64, 0).unwrap_or_default();
     ui.label(format!(
-        "{} satellites · {:.1} km swath · {:.1} days from {} UTC",
+        "{} satellites · {:.1} km observation reach · {:.1} days from {} UTC",
         report.satellites,
         report.swath,
         report.options.days,
@@ -435,10 +449,16 @@ impl Panel {
                 });
             });
             let planet=&tab.planets[self.planet];
-            let swath=tab.settings.pushbroom.swath_km;
+            let swath=tab.settings.pushbroom.observation_reach_km();
             let key=fingerprint(planet,swath,epoch);
-            ui.label(format!("Uses the current {:.1} km pushbroom width and visible constellations in this Earth view.",swath));
-            ui.small("Continuous nadir imaging on a spherical Earth. Daylight, clouds, jobs, resource limits, maneuvers and debris are excluded. A point observation does not imply full AOI coverage.");
+            ui.label(format!("Uses the current {:.1} km observation reach and visible constellations in this Earth view.",swath));
+            if tab.settings.pushbroom.observable_width_km.is_some() {
+                ui.small("Uses observation reach as an access approximation; it does not model a pointing schedule or simultaneous imaging across that width.");
+            }
+            if crate::orbit_presets::has_worldview(planet) {
+                crate::orbit_presets::worldview_note(ui);
+            }
+            ui.small("Geometric access within observation reach on a spherical Earth. Daylight, clouds, jobs, resource limits, maneuvers and debris are excluded. A point observation does not imply full AOI coverage.");
             if ui.add_enabled(!busy,egui::Button::new("Calculate revisit")).clicked() {
                 #[cfg(not(target_arch="wasm32"))]
                 match orbits(planet) {

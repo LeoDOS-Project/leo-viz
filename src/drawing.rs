@@ -1349,7 +1349,7 @@ pub struct Draw3dInput<'a> {
     pub observation_sampler: bool,
     pub observation_marker: Option<(f64, f64)>,
     pub pushbroom: Option<(&'a crate::pushbroom::History, crate::pushbroom::Settings)>,
-    pub generated_aois: Vec<(&'a Arc<crate::aoi::preview::Preview>, f32)>,
+    pub generated_aois: Vec<(&'a Arc<crate::aoi::preview::Preview>, f32, f32)>,
     pub id: &'a str,
     pub constellations: &'a [DrawConstellationData],
     pub flags: View3DFlags,
@@ -3119,7 +3119,7 @@ pub fn draw_3d_view(
                     .with_gpu(gpu_available),
                 );
             }
-            for (preview, opacity) in &generated_aois {
+            for (preview, opacity, fill_opacity) in &generated_aois {
                 let selected = selected_aoi
                     .filter(|(p, _)| Arc::ptr_eq(p, preview))
                     .map(|(_, i)| i);
@@ -3131,6 +3131,7 @@ pub fn draw_3d_view(
                         flattening,
                         *opacity,
                     )
+                    .with_fill(*fill_opacity)
                     .with_selection(selected)
                     .with_gpu(gpu_available),
                 );
@@ -6123,7 +6124,7 @@ pub fn draw_3d_view(
                 } else {
                     rotation * *body_rotation
                 };
-                for (preview, opacity) in &generated_aois {
+                for (preview, opacity, _) in &generated_aois {
                     job_pick.extend(
                         crate::aoi::preview::Overlay::new(
                             Arc::clone(preview),
@@ -6314,7 +6315,7 @@ pub fn draw_map_view(
     gpu_available: bool,
     projection_kind: crate::projection::ProjectionKind,
     detail: Option<DetailLayer>,
-    generated_aois: &[(&Arc<crate::aoi::preview::Preview>, f32)],
+    generated_aois: &[(&Arc<crate::aoi::preview::Preview>, f32, f32)],
     selected_aoi: Option<(&Arc<crate::aoi::preview::Preview>, usize)>,
     areas_of_interest: &[AreaOfInterest],
     job_pick: &mut Vec<crate::aoi::preview::Hit>,
@@ -6370,7 +6371,7 @@ pub fn draw_map_view(
                 .with_gpu(use_gpu),
             );
         }
-        for (preview, opacity) in generated_aois {
+        for (preview, opacity, fill_opacity) in generated_aois {
             let selected = selected_aoi
                 .filter(|(p, _)| Arc::ptr_eq(p, preview))
                 .map(|(_, i)| i);
@@ -6381,6 +6382,7 @@ pub fn draw_map_view(
                     *opacity,
                 )
                 .with_selection(selected)
+                .with_fill(*fill_opacity)
                 .with_gpu(use_gpu),
             );
         }
@@ -6790,7 +6792,7 @@ pub fn draw_map_view(
 
     if response.response.clicked() {
         if let Some(pos) = response.response.interact_pointer_pos() {
-            for (preview, opacity) in generated_aois {
+            for (preview, opacity, _) in generated_aois {
                 if *opacity > 0.0 {
                     job_pick.extend(
                         crate::aoi::preview::Overlay::projected(
@@ -7684,7 +7686,7 @@ pub fn draw_torus(
     (user_rotation, zoom)
 }
 
-fn clip_line_to_rect(
+pub(crate) fn clip_line_to_rect(
     mut p0: egui::Pos2,
     mut p1: egui::Pos2,
     r: egui::Rect,

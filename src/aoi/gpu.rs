@@ -34,10 +34,20 @@ pub(crate) struct Dot {
     pub color: [u8; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct Triangle {
+    pub points: [[f32; 4]; 3],
+    pub anchor: [f32; 4],
+    pub radius: f32,
+    pub color: [u8; 4],
+}
+
 pub(crate) struct Geometry {
     id: usize,
     pub(crate) segments: Vec<Segment>,
     pub(super) dots: Vec<Dot>,
+    pub(super) triangles: Vec<Triangle>,
 }
 
 impl Geometry {
@@ -50,6 +60,7 @@ impl Geometry {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             segments,
             dots,
+            triangles: Vec::new(),
         }
     }
 }
@@ -62,6 +73,7 @@ struct Uniforms {
     viewport: [f32; 4],
     params: [f32; 4],
     map_origin: [f32; 4],
+    appearance: [f32; 4],
 }
 
 struct UploadedGeometry {
@@ -69,6 +81,7 @@ struct UploadedGeometry {
     segments: Vec<(wgpu::Buffer, u32, [f32; 2])>,
     dots: wgpu::Buffer,
     dot_count: u32,
+    triangles: Vec<(wgpu::Buffer, u32)>,
 }
 
 struct View {
@@ -80,6 +93,7 @@ struct Resources {
     #[cfg(test)]
     submit_all_lods: bool,
     lines: wgpu::RenderPipeline,
+    fills: wgpu::RenderPipeline,
     dots: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
@@ -111,40 +125,43 @@ impl Resources {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline =
-            |entry: &'static str, stride: usize, attributes: &[wgpu::VertexAttribute]| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some(entry),
-                        compilation_options: Default::default(),
-                        buffers: &[wgpu::VertexBufferLayout {
-                            array_stride: stride as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes,
-                        }],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fragment"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                    cache: None,
-                })
-            };
+        let pipeline = |entry: &'static str,
+                        fragment: &'static str,
+                        stride: usize,
+                        attributes: &[wgpu::VertexAttribute]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: stride as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
         let lines = pipeline(
             "line_vertex",
+            "fragment",
             std::mem::size_of::<Segment>(),
             &wgpu::vertex_attr_array![
                 0 => Float32x4, 1 => Float32x4, 2 => Float32x4,
@@ -153,15 +170,24 @@ impl Resources {
         );
         let dots = pipeline(
             "dot_vertex",
+            "fragment",
             std::mem::size_of::<Dot>(),
             &wgpu::vertex_attr_array![
                 0 => Float32x4, 1 => Float32, 2 => Unorm8x4,
             ],
         );
+        let fills = pipeline(
+            "fill_vertex",
+            "fill_fragment",
+            std::mem::size_of::<Triangle>(),
+            &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4,
+                3 => Float32x4, 4 => Float32, 5 => Unorm8x4],
+        );
         Self {
             #[cfg(test)]
             submit_all_lods: false,
             lines,
+            fills,
             dots,
             layout,
             format,
@@ -215,6 +241,22 @@ impl Resources {
                         .collect(),
                     dots: upload("aoi_dots", bytemuck::cast_slice(&callback.geometry.dots)),
                     dot_count: callback.geometry.dots.len() as u32,
+                    triangles: callback
+                        .geometry
+                        .triangles
+                        .chunks(
+                            (device.limits().max_buffer_size
+                                / std::mem::size_of::<Triangle>() as u64)
+                                .min(u64::from(u32::MAX))
+                                .max(1) as usize,
+                        )
+                        .map(|chunk| {
+                            (
+                                upload("aoi_fills", bytemuck::cast_slice(chunk)),
+                                chunk.len() as u32,
+                            )
+                        })
+                        .collect(),
                 }
             });
         let view = self
@@ -254,6 +296,11 @@ pub(crate) struct PaintCallback {
 }
 
 impl PaintCallback {
+    pub fn with_fill(mut self, opacity: f32) -> Self {
+        self.uniforms.appearance[0] = opacity.clamp(0.0, 1.0);
+        self
+    }
+
     pub fn new(
         view_id: egui::Id,
         geometry: Arc<Geometry>,
@@ -296,6 +343,7 @@ impl PaintCallback {
                 ],
                 params: [polar_scale as f32, scale as f32, 0.0, 0.0],
                 map_origin: [0.0; 4],
+                appearance: [0.0; 4],
             },
         }
     }
@@ -336,6 +384,7 @@ impl PaintCallback {
                     1.0,
                 ],
                 map_origin: origin,
+                appearance: [0.0; 4],
             },
         }
     }
@@ -394,6 +443,13 @@ impl CallbackTrait for PaintCallback {
             return;
         };
         pass.set_bind_group(0, &view.bind_group, &[]);
+        if self.uniforms.appearance[0] > 0.0 {
+            pass.set_pipeline(&resources.fills);
+            for (buffer, count) in &geometry.triangles {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..3, 0..*count);
+            }
+        }
         pass.set_pipeline(&resources.lines);
         for (buffer, count, scales) in &geometry.segments {
             let scale = self.uniforms.params[1];
