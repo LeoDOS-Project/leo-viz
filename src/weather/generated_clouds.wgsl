@@ -82,10 +82,9 @@ fn generated_optical_depth(lat_lon: vec2f) -> f32 {
             +0.050*(1.0-smoothstep(0.00001,0.00005,pixel))*transported(a,b,blend,10500.0)
             +0.026*(1.0-smoothstep(0.000003,0.000018,pixel))*transported(a,b,blend,35000.0);
     }
-    let excess = 0.222+0.26*fluctuation-air.z;
-    let root_path = max(sqrt(max(air.w,0.0))*(1.0+0.95*fluctuation)+excess,0.0);
-    let path = root_path*root_path;
-    return 125.0*path;
+    let contrast = 1.65 + 3.0*min(air.z,0.25);
+    let amplitude = max(1.0+contrast*fluctuation,0.0);
+    return 125.0 * air.w * amplitude * amplitude / (1.0+0.095*contrast*contrast);
 }
 
 fn apply_generated_clouds(terrain: vec3f, tau: f32, light: f32) -> vec3f {

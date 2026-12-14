@@ -1,4 +1,4 @@
-//! Illustrative tracers follow the velocity that transports the moist layers.
+//! Illustrative tracers follow the column transport velocity.
 
 use super::generated::Scenario;
 use crate::{globe_overlay, map_places::Scene, projection};
@@ -16,6 +16,9 @@ const TRACER_RADIANS_PER_SECOND: f64 = 0.079;
 struct Tracers {
     points: Vec<Vector3<f64>>,
     last_frame: Option<f64>,
+    distance_since_balance: f64,
+    cursor: usize,
+    generation: usize,
 }
 
 impl Tracers {
@@ -26,6 +29,65 @@ impl Tracers {
         } else {
             0.0
         }
+    }
+
+    // Only recycle excess particles. A staggered budget avoids a periodic
+    // restart of the entire overlay, and leaves the brightness of trails alone.
+    fn redistribute(&mut self, count: usize, travel: f64) {
+        const ROWS: usize = 30;
+        const COLS: usize = 60;
+        const BINS: usize = ROWS * COLS;
+        if travel == 0.0 {
+            return;
+        }
+        self.distance_since_balance += travel;
+        if self.distance_since_balance < 0.006 {
+            return;
+        }
+        let budget = (count as f64 * self.distance_since_balance * 1.5).ceil() as usize;
+        self.distance_since_balance = 0.;
+        let bin = |p: &Vector3<f64>| {
+            let x = (0.5 + (-p.z).atan2(p.x) / std::f64::consts::TAU) * COLS as f64;
+            let y = (0.5 + 0.5 * p.y) * ROWS as f64;
+            (y as usize).min(ROWS - 1) * COLS + x as usize % COLS
+        };
+        let mut occupancy = [0usize; BINS];
+        for p in &self.points[..count] {
+            occupancy[bin(p)] += 1;
+        }
+        let mean = count / BINS;
+        // Visit empty bins first. The coprime stride distributes replacements
+        // across the sphere, even when the frame budget is small.
+        let counts = occupancy;
+        let candidates = (0..BINS).map(|i| (self.generation + 701 * i) % BINS);
+        let empty = candidates.clone().filter(|&i| counts[i] == 0);
+        let sparse = candidates.filter(|&i| counts[i] > 0 && counts[i] < mean.saturating_sub(1));
+        let mut targets = empty.chain(sparse);
+        let mut moved = 0;
+        for _ in 0..count {
+            self.cursor = (self.cursor + 1) % count;
+            let p = &mut self.points[self.cursor];
+            let src = bin(p);
+            if occupancy[src] <= mean + 2 {
+                continue;
+            }
+            let Some(dest) = targets.next() else {
+                break;
+            };
+            occupancy[src] -= 1;
+            let seed = (self.generation + moved) as f64;
+            let x = (dest % COLS) as f64 + (0.5 + seed * 0.754877666).fract();
+            let y = (dest / COLS) as f64 + (0.5 + seed * 0.569840291).fract();
+            let (s, c) = ((x / COLS as f64 - 0.5) * std::f64::consts::TAU).sin_cos();
+            let h = 2. * y / ROWS as f64 - 1.;
+            let r = (1. - h * h).sqrt();
+            *p = Vector3::new(r * c, h, -r * s);
+            moved += 1;
+            if moved >= budget {
+                break;
+            }
+        }
+        self.generation = (self.generation + moved + 1) % 1_000_003;
     }
 
     fn populate(&mut self, count: usize) {
@@ -124,6 +186,7 @@ impl PlotItem for Overlay {
         };
         let count = ((clip.width() * clip.height() / 105.0) as usize).clamp(4_200, 8_500);
         tracers.populate(count);
+        tracers.redistribute(count, travel * scale);
         let mut mesh = Mesh::default();
         let colors =
             STREAK_ALPHA.map(|alpha| Color32::from_rgba_unmultiplied(161, 231, 211, alpha));
@@ -226,6 +289,25 @@ mod tests {
         let v = wind_tangent(Vector3::x(), &scenario);
         let [east, north, _, _] = scenario.air(0., 0.);
         assert_eq!(v, Vector3::new(0., north as f64, -(east as f64)));
+    }
+
+    #[test]
+    fn crowded_tracers_repopulate_empty_regions_only_while_playing() {
+        let mut tracers = Tracers::default();
+        tracers.populate(8500);
+        tracers.points.fill(Vector3::x());
+        tracers.redistribute(8500, 0.);
+        assert!(tracers.points.iter().all(|p| *p == Vector3::x()));
+        for _ in 0..100 {
+            tracers.redistribute(8500, 0.008);
+        }
+        let mut bins = [0; 1800];
+        for p in &tracers.points {
+            assert!((p.norm() - 1.).abs() < 1e-10);
+            let lon = (-p.z).atan2(p.x) / std::f64::consts::TAU + 0.5;
+            bins[((1. + p.y) * 15.) as usize * 60 + (lon * 60.) as usize % 60] += 1;
+        }
+        assert!(bins.iter().all(|&n| n > 0));
     }
 
     #[test]

@@ -16,7 +16,11 @@ fn cloud_report(
     start: chrono::DateTime<Utc>,
 ) {
     let time = crate::weather::clock_seconds(start, settings.time);
-    let coverage = 100.0 * weather.coverage(time);
+    let Some(fraction) = weather.coverage(ui.ctx(), time) else {
+        ui.label("Coverage …").on_hover_text("Computing weather for the current Clock time");
+        return;
+    };
+    let coverage = 100.0 * fraction;
     ui.label(format!("Coverage {coverage:.0}%"))
         .on_hover_text("Equal-area samples with visible optical depth ≥ 0.3. Updated every five simulated minutes.");
     if let Some(report) = weather.footprint.as_ref()

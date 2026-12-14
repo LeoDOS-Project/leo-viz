@@ -1,5 +1,5 @@
-//! Forced shallow-water perturbations about a balanced zonal flow. One horizontal
-//! velocity transports three moist layers. All quantities are SI except pressure
+//! Forced shallow-water perturbations about a balanced zonal flow. Three moist layers
+//! are transported with height-dependent shear. All quantities are SI except pressure
 //! (hPa) and temperature (C). This is a synthetic atmosphere, not a forecast.
 
 use super::generated::noise;
@@ -21,7 +21,11 @@ const GRAVITY: f32 = 9.81;
 const DEPTH: f32 = 80.; // equivalent depth of the wave mode
 const PRESSURE: [f32; 3] = [880., 650., 420.];
 const LAND: &[u8; CELLS] = include_bytes!("land.bin"); // scripts/weather-land.py
-const WINDOW: i64 = 16;
+const FORCING_STEPS: i64 = 12;
+const WARMUP: i64 = 96; // two days of forcing before publishing a cold start
+const MAX_REPLAY: i64 = 144; // three days, including warm-up
+const CHECKPOINTS: usize = 16;
+const FRAMES: usize = 48;
 
 #[derive(Clone, Copy, Default)]
 struct Layer {
@@ -37,15 +41,29 @@ fn saturation(t: f32, pressure: f32) -> f32 {
 }
 
 impl Layer {
-    fn adjust(&mut self, pressure: f32) {
-        // Linearize saturation about T to include the warming from condensation.
-        // Transfer between phases before removing precipitating water.
+    fn adjust(&mut self, pressure: f32, spread: f32) -> f32 {
+        // Linearize saturation including latent warming. Integrate the positive
+        // excess of total water over a uniform range of subcell humidities.
+        // Partial cloud can exist before the cell mean reaches saturation.
         let q = saturation(self.temperature, pressure);
-        let slope = q * 17.67 * 243.5 / (self.temperature + 243.5).powi(2);
-        let transfer = ((self.vapour - q) / (1. + 2490. * slope)).max(-self.liquid);
+        let slope =
+            q * 17.67 * 243.5 / (self.temperature + 243.5).powi(2) * (1. + 0.378 / 0.622 * q);
+        let response = 1. / (1. + 2490. * slope);
+        let excess = self.liquid + (self.vapour - q) * response;
+        let width = spread * q * response;
+        let liquid = if excess >= width {
+            excess
+        } else if excess <= -width {
+            0.
+        } else {
+            (excess + width).powi(2) / (4. * width)
+        };
+        let transfer = (liquid - self.liquid).min(self.vapour);
         self.vapour -= transfer;
         self.liquid += transfer;
-        self.temperature += 2490. * transfer;
+        let warming = 2490. * transfer;
+        self.temperature += warming;
+        warming
     }
 }
 
@@ -90,8 +108,8 @@ impl Row {
 
     fn humidity(self, land: f32) -> f32 {
         // Moist convergence belt, relatively dry subtropics and maritime storm tracks.
-        0.86 + 0.10 * self.tropical + 0.09 * self.storm
-            - land * (0.26 - 0.25 * self.tropical - 0.20 * self.storm)
+        0.87 + 0.10 * self.tropical + 0.09 * self.storm
+            - land * (0.235 - 0.22 * self.tropical - 0.20 * self.storm)
     }
 }
 
@@ -121,17 +139,12 @@ impl Stencil {
         let [a, b, c, d] = values;
         mix(mix(a, b, self.x), mix(c, d, self.x), self.y)
     }
-    fn advect(&self, field: &[Cell]) -> Cell {
-        let cells = self.indices.map(|i| &field[i]);
-        Cell {
-            east: self.sample(cells.map(|c| c.east)),
-            north: self.sample(cells.map(|c| c.north)),
-            height: self.sample(cells.map(|c| c.height)),
-            layers: std::array::from_fn(|k| Layer {
-                temperature: self.sample(cells.map(|c| c.layers[k].temperature)),
-                vapour: self.sample(cells.map(|c| c.layers[k].vapour)),
-                liquid: self.sample(cells.map(|c| c.layers[k].liquid)),
-            }),
+    fn layer(&self, field: &[Cell], k: usize) -> Layer {
+        let l = self.indices.map(|i| field[i].layers[k]);
+        Layer {
+            temperature: self.sample(l.map(|c| c.temperature)),
+            vapour: self.sample(l.map(|c| c.vapour)),
+            liquid: self.sample(l.map(|c| c.liquid)),
         }
     }
 }
@@ -146,46 +159,104 @@ fn neighbours(i: usize) -> [usize; 4] {
     ]
 }
 
+// The large-scale pressure and moisture forcing drifts continuously in
+// geographic space and time. Only the forcing is sampled at sparse knots.
+// All prognostic variables carry forward across every knot.
+#[derive(Clone, Copy)]
+struct Forcing {
+    height: f32,
+    humidity: f32,
+}
+
+fn forcing(step: i64) -> Vec<Forcing> {
+    let days = step as f64 * STEP / 86400.;
+    let phase = |rate: f64| (days * rate).rem_euclid(std::f64::consts::TAU) as f32;
+    let offset = Vector3::new(
+        phase(0.053).sin() * 6.,
+        phase(0.039).cos() * 7.,
+        phase(0.071).cos() * 4.,
+    );
+    let midlatitude_drift = phase(0.19);
+    let tropical_drift = phase(-0.085);
+    let mut field = Vec::with_capacity(CELLS);
+    for y in 0..HEIGHT {
+        let r = Row::new(y, 0.);
+        for x in 0..WIDTH {
+            let lon = TAU * (x as f32 + 0.5) / WIDTH as f32 - PI;
+            let at = |angle: f32| {
+                let (s, k) = (lon - angle).sin_cos();
+                Vector3::new(r.cos * k, r.sin, r.cos * s)
+            };
+            let p = at(midlatitude_drift);
+            let equator = at(tropical_drift);
+            let wave = |scale: f32, shift: Vector3<f32>| {
+                let west = (1. - r.sin.abs() * 2.).clamp(0., 1.);
+                let a = noise(p * scale + shift);
+                if west == 0. {
+                    return a;
+                }
+                let b = noise(equator * scale + shift);
+                mix(a, b, west) / ((1. - west).powi(2) + west * west).sqrt()
+            };
+            let broad = wave(5.4, offset);
+            let front = wave(12.7, -offset);
+            field.push(Forcing {
+                height: (95. * broad + 38. * front) * r.cos.sqrt(),
+                humidity: -0.22 * broad + 0.20 * front,
+            });
+        }
+    }
+    field
+}
+
+// Regularized thermal wind between the lower and upper levels. Use the
+// horizontal gradient of the middle layer and limit unresolved fronts.
+fn shear(cells: &[Cell], i: usize, r: Row) -> [f32; 2] {
+    let [w, e, n, s] = neighbours(i).map(|k| cells[k].layers[1].temperature);
+    let factor = 0.5 * 287. * (880.0_f32 / 420.).ln() * r.coriolis
+        / (r.coriolis.powi(2) + 0.00005_f32.powi(2));
+    [
+        (-factor * (n - s) / DY).clamp(-18., 18.),
+        (factor * (e - w) / r.dx).clamp(-18., 18.),
+    ]
+}
+
+const LEVEL: [f32; 3] = [-0.5, 0., 0.5];
+const SPREAD: [f32; 3] = [0.235, 0.205, 0.175];
+
 struct Run {
-    epoch: i64,
-    rows: [Row; HEIGHT],
     cells: Vec<Cell>,
     work: Vec<Cell>,
+    forcing: [Vec<Forcing>; 2],
     step: i64,
+    ready_from: i64,
+}
+
+fn rows(step: i64) -> [Row; HEIGHT] {
+    let days = step as f64 * STEP / 86400.;
+    let season = ((days - 79.) * std::f64::consts::TAU / 365.2425).sin() as f32;
+    std::array::from_fn(|y| Row::new(y, season))
 }
 
 impl Run {
     fn new(epoch: i64) -> Self {
-        let days = epoch as f64 * STEP / 86400.;
-        let season = ((days - 79.) * std::f64::consts::TAU / 365.2425).sin() as f32;
-        let rows: [Row; HEIGHT] = std::array::from_fn(|y| Row::new(y, season));
+        debug_assert_eq!(epoch.rem_euclid(FORCING_STEPS), 0);
+        let rows = rows(epoch);
+        let forcing = [forcing(epoch), forcing(epoch + FORCING_STEPS)];
         let mut cells = vec![Cell::default(); CELLS];
-        let seed = (epoch as u32).wrapping_mul(0x9e3779b9);
-        let offset = Vector3::new(
-            (seed & 1023) as f32,
-            ((seed >> 10) & 1023) as f32,
-            (seed >> 20) as f32,
-        );
         for (i, c) in cells.iter_mut().enumerate() {
             let r = rows[i / WIDTH];
-            let lon = TAU * ((i % WIDTH) as f32 + 0.5) / WIDTH as f32 - PI;
-            let (s, k) = lon.sin_cos();
-            let p = Vector3::new(r.cos * k, r.sin, r.cos * s);
-            let broad = noise(p * 5.4 + offset);
-            let front = noise(p * 12.7 - offset);
-            c.height = (68. * broad + 26. * front) * r.cos.sqrt();
+            let f = forcing[0][i];
+            c.height = f.height;
             c.layers = std::array::from_fn(|j| {
-                let temperature = r.temperature - [0., 16., 36.][j] + 2.5 * front;
-                let local = noise(p * 9. + offset + Vector3::repeat(17. * j as f32));
-                let rh = r.humidity(LAND[i] as f32 / 255.) - [0., 0.09, 0.13][j] - 0.25 * broad
-                    + 0.19 * front
-                    + 0.30 * local;
+                let temperature = r.temperature - [0., 16., 36.][j];
+                let rh = r.humidity(LAND[i] as f32 / 255.) - [0., 0.09, 0.13][j] + f.humidity;
                 let mut layer = Layer {
                     temperature,
                     vapour: rh.clamp(0.15, 1.06) * saturation(temperature, PRESSURE[j]),
                     liquid: 0.,
                 };
-                layer.adjust(PRESSURE[j]);
+                layer.adjust(PRESSURE[j], SPREAD[j]);
                 layer
             });
         }
@@ -198,57 +269,80 @@ impl Run {
             cells[i].north = factor * (e - w) / r.dx;
         }
         Self {
-            epoch,
-            rows,
+            forcing,
             cells,
             work: vec![Cell::default(); CELLS],
             step: epoch,
+            ready_from: epoch + WARMUP,
         }
     }
 
     fn advance(&mut self) {
+        let rows = rows(self.step);
+        let phase = self.step.rem_euclid(FORCING_STEPS) as f32 / FORCING_STEPS as f32;
         // Semi-Lagrangian transport. Update thickness from horizontal convergence
         // before taking its pressure gradient (forward-backward gravity wave step).
         for (i, dst) in self.work.iter_mut().enumerate() {
-            let r = self.rows[i / WIDTH];
+            let r = rows[i / WIDTH];
             let src = &self.cells[i];
             let [w, e, n, s] = neighbours(i).map(|k| &self.cells[k]);
             let convergence = 0.5 * ((w.east - e.east) / r.dx + (s.north - n.north) / DY);
-            let stencil = Stencil::at(
-                (i % WIDTH) as f32 - DT * src.east / r.dx,
-                (i / WIDTH) as f32 + DT * src.north / DY,
-            );
-            *dst = stencil.advect(&self.cells);
-            dst.height = (dst.height + DT * DEPTH * convergence) * 0.986;
+            let departure = |u: f32, v: f32| {
+                Stencil::at(
+                    (i % WIDTH) as f32 - DT * u / r.dx,
+                    (i / WIDTH) as f32 + DT * v / DY,
+                )
+            };
+            let stencil = departure(src.east, src.north);
+            let cells = stencil.indices.map(|k| &self.cells[k]);
+            dst.east = stencil.sample(cells.map(|c| c.east));
+            dst.north = stencil.sample(cells.map(|c| c.north));
+            let height = stencil.sample(cells.map(|c| c.height));
+            let [du, dv] = shear(&self.cells, i, r);
+            let (a, b) = (self.forcing[0][i], self.forcing[1][i]);
+            let pressure = mix(a.height, b.height, phase);
+            let humidity = mix(a.humidity, b.humidity, phase);
+            dst.height = height + DT * DEPTH * convergence + 0.065 * (pressure - height);
             let land = LAND[i] as f32 / 255.;
             let local_time = TAU * ((i % WIDTH) as f32 + 0.5) / WIDTH as f32
                 + TAU * self.step.rem_euclid(48) as f32 / 48.;
             let heating = (local_time - 0.65).cos() * land * r.cos;
             let lift = (DT * convergence).clamp(-0.06, 0.06);
+            let mut warming = 0.;
             for (j, layer) in dst.layers.iter_mut().enumerate() {
+                let offset = LEVEL[j];
+                *layer = departure(src.east + du * offset, src.north + dv * offset)
+                    .layer(&self.cells, j);
                 let t = r.temperature - [0., 16., 36.][j] + heating * [6., 2., 0.][j];
                 // Relax towards the seasonal profile. Convergence lifts and cools
                 // the column. The bottom layer exchanges moisture with the surface.
-                layer.temperature += (t - layer.temperature) * 0.055 - lift * [10., 22., 28.][j];
-                let target = saturation(t, PRESSURE[j]) * (r.humidity(land) - [0., 0.09, 0.13][j]);
-                layer.vapour += (target - layer.vapour) * [0.060, 0.018, 0.012][j];
-                layer.adjust(PRESSURE[j]);
+                layer.temperature += (t - layer.temperature) * 0.075 - lift * [10., 22., 28.][j];
+                let rh = r.humidity(land) - [0., 0.09, 0.13][j] + humidity;
+                let target = saturation(t, PRESSURE[j]) * rh.clamp(0.15, 1.08);
+                layer.vapour += (target - layer.vapour) * [0.100, 0.080, 0.065][j];
+                warming += layer.adjust(PRESSURE[j], SPREAD[j]);
                 layer.liquid -= 0.35 * (layer.liquid - 0.00002).max(0.);
             }
+            // Hypsometric thickness response to latent heating in three 100 hPa slabs.
+            dst.height += (287. / GRAVITY) * (880.0_f32 / 420.).ln() * warming / 3.;
         }
         for (i, dst) in self.cells.iter_mut().enumerate() {
-            let r = self.rows[i / WIDTH];
+            let r = rows[i / WIDTH];
             let [w, e, n, s] = neighbours(i).map(|k| self.work[k].height);
             let c = self.work[i];
             let u = c.east - r.jet - DT * GRAVITY * 0.5 * (e - w) / r.dx;
             let v = c.north - DT * GRAVITY * 0.5 * (n - s) / DY;
             let (sin, cos) = (r.coriolis * DT).sin_cos();
-            let drag = 0.986 - 0.016 * LAND[i] as f32 / 255.;
+            let drag = 0.958 - 0.016 * LAND[i] as f32 / 255.;
             *dst = c;
             dst.east = r.jet + drag * (u * cos + v * sin);
             dst.north = drag * (v * cos - u * sin);
         }
         self.step += 1;
+        if self.step.rem_euclid(FORCING_STEPS) == 0 {
+            self.forcing.swap(0, 1);
+            self.forcing[1] = forcing(self.step + FORCING_STEPS);
+        }
     }
 }
 
@@ -256,61 +350,113 @@ impl Run {
 // vertically integrated condensate (kg/m²). Each slab represents 100 hPa.
 pub type Field = Arc<Vec<[f32; 4]>>;
 
-fn column(c: &Cell) -> [f32; 4] {
+fn column(cells: &[Cell], i: usize, r: Row) -> [f32; 4] {
+    let c = &cells[i];
+    let [du, dv] = shear(cells, i, r);
+    let mut moment = 0.;
     let mut deficit = 1.0_f32;
     let mut water = 0.;
-    for (layer, pressure) in c.layers.iter().zip(PRESSURE) {
+    for (j, (layer, pressure)) in c.layers.iter().zip(PRESSURE).enumerate() {
         deficit = deficit.min(1. - layer.vapour / saturation(layer.temperature, pressure));
-        water += layer.liquid * 10000. / GRAVITY;
+        let mass = layer.liquid * 10000. / GRAVITY;
+        water += mass;
+        moment += mass * LEVEL[j];
     }
-    [c.east, c.north, deficit.max(0.), water]
+    // A small clear-sky weight avoids an abrupt turn as the last drops evaporate.
+    let level = moment / (water + 0.005);
+    [
+        c.east + level * du,
+        c.north + level * dv,
+        deficit.max(0.),
+        water,
+    ]
 }
 
+// Keep recent outputs for instant reversal and full solver checkpoints for
+// longer rewinds. Forward playback crosses checkpoints without reseeding.
 #[derive(Default)]
 pub struct Timeline {
-    runs: Vec<Run>,
+    run: Option<Run>,
+    checkpoints: VecDeque<(i64, Vec<Cell>)>,
     frames: VecDeque<(i64, Field)>,
 }
 
 impl Timeline {
-    pub(super) fn field(&mut self, step: i64) -> Field {
+    pub(super) fn poll_pair(&mut self, step: i64, mut budget: usize) -> Option<[Field; 2]> {
+        Some([
+            self.poll_field(step, &mut budget)?,
+            self.poll_field(step + 1, &mut budget)?,
+        ])
+    }
+
+    fn poll_field(&mut self, step: i64, budget: &mut usize) -> Option<Field> {
         if let Some((_, f)) = self.frames.iter().find(|(t, _)| *t == step) {
-            return f.clone();
+            return Some(f.clone());
         }
-        // Two overlapping, independently seeded integrations bound work on seeks.
-        // Fade in the younger run with zero slope at each eight-hour boundary.
-        let epoch = step.div_euclid(WINDOW) * WINDOW;
-        self.runs
-            .retain(|r| (r.epoch == epoch || r.epoch == epoch - WINDOW) && r.step <= step);
-        for start in [epoch - WINDOW, epoch] {
-            if !self.runs.iter().any(|r| r.epoch == start) {
-                self.runs.push(Run::new(start));
+        if *budget == 0 {
+            return None;
+        }
+        let current = self
+            .run
+            .as_ref()
+            .filter(|r| r.ready_from <= step)
+            .map(|r| r.step);
+        let checkpoint = self
+            .checkpoints
+            .iter()
+            .filter(|(t, _)| *t <= step)
+            .max_by_key(|(t, _)| *t);
+        let restore = current.is_none_or(|t| {
+            t > step || step - t > MAX_REPLAY || checkpoint.is_some_and(|(k, _)| *k > t)
+        });
+        if restore {
+            // Distant uncached dates need bounded spin-up under the forcing
+            // for that date. Normal playback never enters this branch.
+            self.run = Some(
+                if let Some((t, cells)) = checkpoint.filter(|(t, _)| step - t <= MAX_REPLAY) {
+                    Run {
+                        cells: cells.clone(),
+                        work: vec![Cell::default(); CELLS],
+                        forcing: [forcing(*t), forcing(*t + FORCING_STEPS)],
+                        step: *t,
+                        ready_from: *t,
+                    }
+                } else {
+                    // Include the preceding checkpoint for reverse playback.
+                    let first =
+                        (step + FORCING_STEPS).div_euclid(FORCING_STEPS * 2) * FORCING_STEPS * 2;
+                    Run::new(first - FORCING_STEPS - WARMUP)
+                },
+            );
+        }
+        let run = self.run.as_mut().unwrap();
+        while run.step < step {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            run.advance();
+            if run.step >= run.ready_from
+                && run.step.rem_euclid(FORCING_STEPS) == 0
+                && !self.checkpoints.iter().any(|(t, _)| *t == run.step)
+            {
+                if self.checkpoints.len() >= CHECKPOINTS {
+                    self.checkpoints.pop_front();
+                }
+                self.checkpoints.push_back((run.step, run.cells.clone()));
             }
         }
-        self.runs.sort_by_key(|r| r.epoch);
-        for run in &mut self.runs {
-            while run.step < step {
-                run.advance();
-            }
-        }
-        let t = (step - epoch) as f32 / WINDOW as f32;
-        let blend = t * t * (3. - 2. * t);
-        let values: Field = Arc::new(
-            self.runs[0]
-                .cells
-                .iter()
-                .zip(&self.runs[1].cells)
-                .map(|(a, b)| {
-                    let (a, b) = (column(a), column(b));
-                    std::array::from_fn(|j| mix(a[j], b[j], blend))
-                })
-                .collect(),
+        let rows = rows(step);
+        let values = Arc::new(
+            (0..CELLS)
+                .map(|i| column(&run.cells, i, rows[i / WIDTH]))
+                .collect::<Vec<_>>(),
         );
-        if self.frames.len() >= 36 {
+        if self.frames.len() >= FRAMES {
             self.frames.pop_front();
         }
         self.frames.push_back((step, values.clone()));
-        values
+        Some(values)
     }
 }
 
@@ -333,7 +479,7 @@ mod tests {
                 vapour,
                 liquid,
             };
-            l.adjust(1000.);
+            l.adjust(1000., 0.);
             assert!(l.vapour >= 0. && l.liquid >= 0.);
             assert!((l.liquid + l.vapour - vapour - liquid).abs() < 1e-8);
             assert!((l.temperature + 2490. * (l.vapour - vapour) - 20.).abs() < 1e-5);
@@ -349,7 +495,7 @@ mod tests {
     fn integration_stays_bounded_and_changes_the_wind() {
         let mut run = Run::new(0);
         let before = run.cells.clone();
-        for _ in 0..2 * WINDOW {
+        for _ in 0..32 {
             run.advance();
             for c in &run.cells {
                 assert!(c.east.hypot(c.north) < 100.);
@@ -364,6 +510,56 @@ mod tests {
             .filter(|(a, b)| (a.north - b.north).abs() > 1.)
             .count();
         assert!(changed > CELLS / 10);
+    }
+
+    #[test]
+    fn replay_from_checkpoint_after_frame_eviction_is_exact() {
+        let mut clock = Timeline::default();
+        assert!(clock.poll_pair(15, 1).is_none());
+        let before = clock.poll_pair(15, usize::MAX).unwrap();
+        let after = clock.poll_pair(16, usize::MAX).unwrap();
+        assert!(Arc::ptr_eq(&before[1], &after[0]));
+        // Cross the old 8-hour boundary by integrating the same state.
+        let mut run = clock.run.take().unwrap();
+        assert_eq!(run.step, 17);
+        run.advance();
+        let expected = column(&run.cells, WIDTH * 20, rows(18)[20]);
+        clock.frames.clear();
+        let replay = clock.poll_pair(15, usize::MAX).unwrap();
+        assert!(before == replay);
+        assert_eq!(
+            clock.poll_pair(17, usize::MAX).unwrap()[1][WIDTH * 20],
+            expected
+        );
+    }
+
+    #[test]
+    fn cloud_transport_uses_the_wind_at_the_wet_level() {
+        let mut cells = vec![Cell::default(); CELLS];
+        let i = CELLS / 4 + WIDTH / 2;
+        let r = rows(0)[i / WIDTH];
+        cells[i - WIDTH].layers[1].temperature = -5.;
+        cells[i + WIDTH].layers[1].temperature = 5.;
+        cells[i].layers[0].liquid = 0.0001;
+        let low = column(&cells, i, r);
+        cells[i].layers.swap(0, 2);
+        let high = column(&cells, i, r);
+        assert!(low[0] < 0. && high[0] > 0.);
+        assert_eq!(low[3], high[3]);
+    }
+
+    #[test]
+    fn condensation_changes_pressure_and_horizontal_motion() {
+        let mut dry = Run::new(0);
+        let mut wet = Run::new(0);
+        let i = CELLS / 4 + WIDTH / 2;
+        let layer = &mut wet.cells[i].layers[0];
+        layer.vapour = 1.2 * saturation(layer.temperature, PRESSURE[0]);
+        dry.cells[i].layers[0].vapour = 0.;
+        dry.advance();
+        wet.advance();
+        assert!(wet.cells[i].height > dry.cells[i].height);
+        assert_ne!(wet.cells[i + 1].east, dry.cells[i + 1].east);
     }
 
     #[test]

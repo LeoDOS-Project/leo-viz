@@ -3051,11 +3051,11 @@ impl eframe::App for App {
             viewer.weather.footprint = None;
         }
         if let Some(rs) = &viewer.render_state {
-            // Complete any Clock seek before taking the renderer lock.
+            // Never display cloud data from another Clock interval during a seek.
             let scenario = show_clouds.then(|| {
                 let time = crate::weather::clock_seconds(viewer.start_timestamp, tab.settings.time);
-                viewer.weather.timeline.scenario(time)
-            });
+                viewer.weather.scenario(ctx, time)
+            }).flatten();
             if let Some(gpu) = rs.renderer.write().callback_resources.get_mut::<GpuResources>() {
                 gpu.generated_clouds = scenario;
             }

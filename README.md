@@ -617,35 +617,42 @@ compute profiles remain editable.
 ## Simulated weather
 
 In the Earth view, turn on **Weather → Clouds → Cloud cover**. The Clock
-determines the atmospheric state, including when you pause, rewind or seek.
-**Simulated wind** shows the local direction of transport. Streaks move at
-an illustrative speed for readability.
+controls the atmosphere. **Simulated wind** shows the local direction of
+transport, weighted towards the levels carrying cloud water. Streaks move at
+an illustrative speed and stop when the Clock pauses. A small number move
+from crowded areas into gaps during playback.
 
-Cloud extent and optical depth follow the simulated moisture field.
-Every five simulated minutes, **Coverage** counts how many of 4,050 equal-area samples have a visible optical
-depth of at least 0.3. This threshold is a modelling choice.
-For the selected pushbroom strip, **Light blocked** estimates the average loss
-of the direct vertical beam, using the current atmosphere across
-the whole strip. It leaves the image preview and capture scheduling unchanged.
+Every five simulated minutes, **Coverage** counts how many of 4,050 equal-area
+samples have a visible optical depth of at least 0.3. This threshold is a
+modelling choice. For the selected pushbroom strip, **Light blocked** estimates
+the average loss of the direct vertical beam, using the current atmosphere
+across the whole strip. It leaves the image preview and capture scheduling
+unchanged.
 
 The CPU advances rotating shallow-water perturbations around a prescribed
-zonal flow at 30-minute intervals on a 192 × 96 grid. Three moist layers
-share the wind. Their temperatures and vapour respond to latitude, season,
-land fraction, local heating and convergence. Saturation adjustment transfers
-water between vapour and liquid. Precipitation drains excess condensate.
-The land fractions come from the bundled Natural Earth coastline, via
-`scripts/weather-land.py`. No weather downloads are required.
+zonal flow at 30-minute intervals on a 192 × 96 grid. Large-scale pressure
+and humidity forcing evolves with time. Temperature gradients produce
+vertical wind shear, so the three layers transport moisture at different
+velocities. Each layer exchanges vapour and liquid according to saturation
+and an assumed spread of humidity within each cell. Latent heating changes
+the layer temperature and feeds back into the pressure gradient. Precipitation
+drains excess condensate. Land fractions come from the bundled Natural Earth
+coastline via `scripts/weather-land.py`. No weather downloads are required.
 
-The GPU interpolates along the wind on a 768 × 384 grid (about 52 km at
-the equator). Smaller structures use wind-driven procedural fluctuations
-in the estimated liquid water path. Visible optical depth assumes 12 µm
+The GPU interpolates along the column wind on a 768 × 384 grid (about 52 km
+at the equator). Procedural detail redistributes simulated cloud water at
+smaller scales. A dry column stays clear. Visible optical depth assumes 12 µm
 droplets. The display approximates diffuse reflection and adds fine detail
-when zoomed in. The model omits ice microphysics and vertical wind shear.
+when zoomed in. The model omits ice microphysics.
 
-For repeatable seeks, a new deterministic integration starts every eight
-hours and blends with the preceding run. Recent fields are cached. This
-limits how long individual systems persist. The weather is synthetic and
-has no predictive relationship to conditions on the selected date.
+Forward playback integrates continuously. Recent frames and six-hour
+checkpoints support rewinding. A jump outside the cache and replay range
+initializes the atmosphere with at least two simulated days of prior forcing.
+This can produce small local differences from continuous playback. During
+a seek, a pending coverage value appears as **Coverage …**. The native app
+prepares nearby states on a background thread. The browser spreads the work
+over successive frames. Weather is synthetic and cannot predict conditions
+on the selected date.
 
 ## Pushbroom observation preview
 

@@ -3,6 +3,7 @@
 mod atmosphere;
 pub(crate) mod generated;
 pub(crate) mod gpu;
+mod scheduler;
 pub(crate) mod wind;
 
 const COVERAGE_INTERVAL_SECONDS: f64 = 300.0;
@@ -13,7 +14,7 @@ pub(crate) fn clock_seconds(start: chrono::DateTime<chrono::Utc>, elapsed: f64) 
 
 #[derive(Default)]
 pub(crate) struct Weather {
-    pub timeline: atmosphere::Timeline,
+    scheduler: scheduler::Scheduler,
     coverage: Option<(i64, f64)>,
     pub footprint: Option<FootprintCloudCover>,
 }
@@ -25,19 +26,27 @@ pub(crate) struct FootprintCloudCover {
 }
 
 impl Weather {
-    pub(crate) fn coverage(&mut self, time: f64) -> f64 {
+    pub(crate) fn scenario(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        time: f64,
+    ) -> Option<generated::Scenario> {
+        let step = (time / atmosphere::STEP).floor() as i64;
+        let fields = self.scheduler.fields(ctx, step)?;
+        Some(generated::Scenario::from_fields(time, fields))
+    }
+
+    pub(crate) fn coverage(&mut self, ctx: &eframe::egui::Context, time: f64) -> Option<f64> {
         let step = (time / COVERAGE_INTERVAL_SECONDS).floor() as i64;
         if let Some((cached_key, coverage)) = self.coverage {
             if cached_key == step {
-                return coverage;
+                return Some(coverage);
             }
         }
 
         const LATITUDE_BANDS: u32 = 45;
         const LONGITUDES: u32 = 90;
-        let scenario = self
-            .timeline
-            .scenario(step as f64 * COVERAGE_INTERVAL_SECONDS);
+        let scenario = self.scenario(ctx, step as f64 * COVERAGE_INTERVAL_SECONDS)?;
         let mut cloudy = 0.0;
         // Uniform spacing in sin(latitude) gives each sample the same area.
         for row in 0..LATITUDE_BANDS {
@@ -51,7 +60,7 @@ impl Weather {
         }
         let coverage = cloudy / f64::from(LATITUDE_BANDS * LONGITUDES);
         self.coverage = Some((step, coverage));
-        coverage
+        Some(coverage)
     }
 
     pub(crate) fn measure_footprint(
@@ -84,15 +93,25 @@ mod tests {
     #[test]
     fn coverage_tracks_the_clock_and_reuses_the_current_interval() {
         let mut weather = Weather::default();
-        let observations =
-            [0.0, 2.0, 4.0, 7.0, 168.0].map(|hours| weather.coverage(hours * 3_600.0));
+        let ctx = eframe::egui::Context::default();
+        let mut coverage = |time| {
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(v) = weather.coverage(&ctx, time) {
+                    break v;
+                }
+                assert!(start.elapsed().as_secs() < 60);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let observations = [0.0, 2.0, 4.0, 7.0, 168.0].map(|hours| coverage(hours * 3_600.0));
         let low = observations.into_iter().fold(1.0_f64, f64::min);
         let high = observations.into_iter().fold(0.0_f64, f64::max);
         assert!(
             low > 0.35 && high < 0.90 && high - low > 0.01,
             "{observations:?}"
         );
-        assert_eq!(weather.coverage(299.), observations[0]);
-        assert_eq!(weather.coverage(0.), observations[0]);
+        assert_eq!(coverage(299.), observations[0]);
+        assert_eq!(coverage(0.), observations[0]);
     }
 }

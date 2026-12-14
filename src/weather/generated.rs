@@ -1,7 +1,9 @@
 //! The same cloud water and optical depth are sampled for the globe, map,
 //! coverage statistic and satellite footprint. No camera state enters the model.
 
-use super::atmosphere::{self, Field, Timeline, HEIGHT, RADIUS, STEP, WIDTH};
+#[cfg(test)]
+use super::atmosphere::Timeline;
+use super::atmosphere::{self, Field, HEIGHT, RADIUS, STEP, WIDTH};
 use nalgebra::Vector3;
 
 // Visible extinction of liquid droplets, effective radius 12 micrometres.
@@ -15,14 +17,21 @@ pub struct Scenario {
     pub detail: [f32; 4],
 }
 
+#[cfg(test)]
 impl Timeline {
     pub fn scenario(&mut self, seconds: f64) -> Scenario {
         let step = (seconds / STEP).floor() as i64;
+        Scenario::from_fields(seconds, self.poll_pair(step, usize::MAX).unwrap())
+    }
+}
+
+impl Scenario {
+    pub(super) fn from_fields(seconds: f64, fields: [Field; 2]) -> Self {
         let age = seconds / TURBULENCE_SECONDS;
         let epoch = age.floor() as i64;
         let seed = |e: i64| ((e as u32).wrapping_mul(0x9e3779b9) >> 22) as f32;
         Scenario {
-            fields: [self.field(step), self.field(step + 1)],
+            fields,
             fraction: seconds.rem_euclid(STEP) as f32 / STEP as f32,
             detail: [
                 (age - age.floor()) as f32,
@@ -32,9 +41,7 @@ impl Timeline {
             ],
         }
     }
-}
 
-impl Scenario {
     #[cfg(test)]
     pub fn new(seconds: f64) -> Self {
         Timeline::default().scenario(seconds)
@@ -108,13 +115,12 @@ impl Scenario {
             + 0.16 * n(a, b, 410.)
             + 0.12 * n(a, b, 920.)
             + 0.07 * n(a, b, 2050.);
-        // Subgrid saturation variability breaks a cell-mean condensate into
-        // cloudy and clear parts. The quadratic closure is empirical.
-        let excess = 0.222 + 0.26 * fluctuation - deficit;
-        let path = (water.sqrt() * (1. + 0.95 * fluctuation) + excess)
-            .max(0.)
-            .powi(2);
-        EXTINCTION * path
+        // Redistribute the simulated liquid within each column. Normalize
+        // the second moment using the measured variance of the noise field.
+        let contrast = 1.65 + 3. * deficit.min(0.25);
+        let factor =
+            (1. + contrast * fluctuation).max(0.).powi(2) / (1. + 0.095 * contrast * contrast);
+        EXTINCTION * water * factor
     }
 }
 
@@ -174,6 +180,17 @@ mod tests {
         let transmittance = |s: &Scenario| (-s.optical_depth(73.17, -2.)).exp();
         assert!((transmittance(&a) - transmittance(&b)).abs() < 0.03);
         assert_eq!(clock.scenario(-0.02).fields, before.fields);
+    }
+
+    #[test]
+    fn procedural_detail_cannot_create_water_in_a_dry_column() {
+        let field = std::sync::Arc::new(vec![[5., -2., 0., 0.]; atmosphere::CELLS]);
+        let s = Scenario::from_fields(900., [field.clone(), field]);
+        for lat in (-85..85).step_by(5) {
+            for lon in (-180..180).step_by(5) {
+                assert_eq!(s.optical_depth(lon as f64, lat as f64), 0.);
+            }
+        }
     }
 
     #[test]
