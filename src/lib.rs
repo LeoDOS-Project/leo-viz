@@ -7,13 +7,7 @@
 mod aep8;
 mod aoi;
 mod app;
-#[cfg(not(target_arch = "wasm32"))]
-mod bridge;
-#[cfg(not(target_arch = "wasm32"))]
-mod bridge_server;
 mod celestial;
-#[cfg(not(target_arch = "wasm32"))]
-mod cfs;
 mod config;
 mod conjunction;
 mod demo;

@@ -27,8 +27,6 @@ pub enum Propagator {
     Keplerian,
     J2,
     Numerical,
-    #[cfg(not(target_arch = "wasm32"))]
-    Lib42,
 }
 
 #[derive(Clone)]
@@ -138,8 +136,6 @@ pub struct ConstellationConfig {
     pub physics: crate::physics::PhysicsConfig,
     pub physics_state: Vec<crate::physics::SatellitePhysics>,
     pub numerical: Option<NumericalState>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub cfs: Option<std::sync::Arc<std::sync::Mutex<crate::cfs::Cfs>>>,
 }
 
 impl ConstellationConfig {
@@ -173,8 +169,6 @@ impl ConstellationConfig {
             physics: crate::physics::PhysicsConfig::default(),
             physics_state: Vec::new(),
             numerical: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            cfs: None,
         }
     }
 
@@ -481,16 +475,6 @@ pub struct PlanetConfig {
 }
 
 impl PlanetConfig {
-    /// Returns `true` if any constellation on this planet has a live
-    /// cFS instance. Ground stations are immutable while any cFS is
-    /// running because each launched router holds a frozen copy of
-    /// the table; mutations would diverge from what the router sees.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn has_running_cfs(&self) -> bool {
-        self.constellations.iter().any(|c| c.cfs.is_some())
-    }
-
-    #[cfg(target_arch = "wasm32")]
     pub fn has_running_cfs(&self) -> bool {
         false
     }

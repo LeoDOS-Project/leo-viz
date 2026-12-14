@@ -2413,27 +2413,10 @@ impl ViewerState {
                                 const_to_remove = Some(cidx);
                             }
                         }
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            let snaps: Vec<crate::cfs::GroundStationSnapshot> = planet
-                                .ground_stations
-                                .iter()
-                                .enumerate()
-                                .map(|(i, gs)| crate::cfs::GroundStationSnapshot {
-                                    station_id: i as u8,
-                                    lat_deg: gs.lat,
-                                    lon_deg: gs.lon,
-                                })
-                                .collect();
-                            crate::cfs::render_cfs_button(ui, cons, &snaps);
-                        }
                     });
 
                     ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let editable = cons.cfs.is_none();
-                    #[cfg(target_arch = "wasm32")]
                     let editable = true;
                     ui.horizontal(|ui| {
                         let mut sats = cons.sats_per_plane as i32;
@@ -2573,9 +2556,6 @@ impl ViewerState {
                                 .on_hover_text("J2 secular perturbations (RAAN drift, ω precession, mean motion correction)");
                             ui.selectable_value(&mut cons.propagator, Propagator::Numerical, "RK4")
                                 .on_hover_text("Numerical RK4 integration with J2 (per-satellite state, forward-only)");
-                            #[cfg(not(target_arch = "wasm32"))]
-                            ui.selectable_value(&mut cons.propagator, Propagator::Lib42, "J2 Osc")
-                                .on_hover_text("J2 osculating via NASA 42 (secular drifts + periodic SMA corrections)");
                         });
                     });
 
@@ -4533,23 +4513,6 @@ impl ViewerState {
                         } else {
                             Vec::new()
                         };
-                        #[cfg(not(target_arch = "wasm32"))]
-                        let flash_intensities: Vec<
-                            std::collections::HashMap<u32, f32>,
-                        > = constellations_data
-                            .iter()
-                            .map(|(_, _, _, _, orig_idx, _)| {
-                                if *orig_idx == usize::MAX {
-                                    std::collections::HashMap::new()
-                                } else {
-                                    crate::cfs::flash_intensities(
-                                        &planet.constellations[*orig_idx],
-                                        800,
-                                    )
-                                }
-                            })
-                            .collect();
-                        #[cfg(target_arch = "wasm32")]
                         let flash_intensities: Vec<
                             std::collections::HashMap<u32, f32>,
                         > = constellations_data

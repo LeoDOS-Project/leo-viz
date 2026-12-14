@@ -3,6 +3,7 @@ name = "leo-viz"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
+autobins = false
 
 [dependencies]
 eframe = { version = "0.36.1", default-features = false, features = [
@@ -37,9 +38,6 @@ eframe = { version = "0.36.1", default-features = false, features = [
     "persistence",
 ] }
 ureq = "2.9"
-ctrlc = "3.4"
-leodos-lib42 = { path = "../LeoDOS/crates/leodos-lib42" }
-leodos-bridge = { path = "../LeoDOS/crates/leodos-bridge" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 eframe = { version = "0.36.1", default-features = false, features = [

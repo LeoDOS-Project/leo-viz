@@ -198,95 +198,7 @@ impl WalkerConstellation {
         };
         let dead = self.altitude_km < 100.0;
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let use_lib42 = self.propagator == Propagator::Lib42;
-        #[cfg(target_arch = "wasm32")]
-        let use_lib42 = false;
-
-        if use_lib42 {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                // 42 uses meters internally
-                let sma_m = semi_major * 1000.0;
-                let mu_m = self.planet_mu * 1e9; // km³/s² → m³/s²
-                let re_m = self.planet_equatorial_radius * 1000.0;
-                let j2 = self.planet_j2;
-                let slr_m = sma_m * (1.0 - ecc * ecc);
-                let re_slr = re_m / slr_m;
-                let n = (mu_m / (sma_m * sma_m * sma_m)).sqrt();
-                let j2_rw2bya = j2 * re_m * re_m / sma_m;
-
-                // J2 secular drift rates (same as 42's formulas)
-                let raan_dot = -1.5 * j2 * re_slr * re_slr * n * inc.cos();
-                let argp_dot = 1.5 * j2 * re_slr * re_slr * n * (2.0 - 2.5 * inc.sin().powi(2));
-
-                for plane in 0..self.num_planes {
-                    let raan_initial = raan_offset + raan_step * plane as f64 - center_offset;
-                    let phase_offset = phase_step * plane as f64;
-
-                    for sat in 0..sats_per_plane {
-                        let m0 = sat_step * sat as f64 - sat_center_offset + phase_offset;
-
-                        let mut orb = leodos_lib42::sim::OrbitType::default();
-                        orb.Regime = 2; // ORB_CENTRAL
-                        orb.World = 3; // EARTH
-                        orb.Exists = 1;
-                        orb.mu = mu_m;
-                        orb.SMA = sma_m;
-                        orb.MeanSMA = sma_m;
-                        orb.ecc = ecc;
-                        orb.inc = inc;
-                        orb.RAAN = raan_initial;
-                        orb.RAAN0 = raan_initial;
-                        orb.ArgP = omega;
-                        orb.ArgP0 = omega;
-                        orb.MeanAnom = m0;
-                        orb.MeanAnom0 = m0;
-                        orb.MeanMotion = n;
-                        orb.Period = 2.0 * PI / n;
-                        orb.SLR = slr_m;
-                        orb.alpha = 1.0 / sma_m;
-                        orb.rmin = sma_m * (1.0 - ecc);
-                        orb.Epoch = 0.0;
-                        orb.J2DriftEnabled = if dead { 0 } else { 1 };
-                        orb.RAANdot = raan_dot;
-                        orb.ArgPdot = argp_dot;
-                        orb.J2Rw2bya = j2_rw2bya;
-
-                        // DynTime = simulation time in seconds
-                        leodos_lib42::orbit::mean_eph_to_rv(&mut orb, time);
-
-                        // PosN is in meters, convert to km
-                        // 42 uses ECI: x,y equatorial, z north
-                        // Walker uses: x,z equatorial, y north
-                        let x = orb.PosN[0] / 1000.0;
-                        let y = orb.PosN[2] / 1000.0;
-                        let z = -orb.PosN[1] / 1000.0;
-
-                        let r = (x * x + y * y + z * z).sqrt();
-                        let ascending = (orb.anom + orb.ArgP).cos() > 0.0;
-                        let lat = (y / r).asin().to_degrees();
-                        let lon = -z.atan2(x).to_degrees();
-
-                        positions.push(SatelliteState {
-                            plane,
-                            sat_index: sat,
-                            x,
-                            y,
-                            z,
-                            lat,
-                            lon,
-                            ascending,
-                            neighbors: Vec::new(),
-                            name: None,
-                            tle_inclination_deg: None,
-                            tle_mean_motion: None,
-                        });
-                    }
-                }
-            }
-        } else {
-            let inc_cos = inc.cos();
+        let inc_cos = inc.cos();
             let inc_sin = inc.sin();
             let r_ratio = self.planet_equatorial_radius / semi_major;
             let use_j2 = self.propagator == Propagator::J2;
@@ -382,8 +294,6 @@ impl WalkerConstellation {
                     });
                 }
             }
-        }
-
         let no_plane_wrap = is_star || self.partial_coverage();
         let no_sat_wrap = self.partial_sat_coverage();
         let offsets: &[(isize, isize)] = match self.isl_neighbors {
