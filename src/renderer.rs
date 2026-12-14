@@ -4,7 +4,7 @@ use nalgebra::Matrix3;
 use std::collections::HashMap;
 
 use crate::celestial::{CelestialBody, Skin, TextureResolution};
-use crate::weather::generated::{CloudSystem, Scenario, SYSTEM_COUNT};
+use crate::weather::{generated::Scenario, gpu::AtmosphereGpu};
 use crate::texture::{EarthTexture, RingTexture};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -99,9 +99,7 @@ pub struct PlanetUniforms {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GeneratedCloudUniforms {
-    params: [f32; 4],
     detail: [f32; 4],
-    systems: [CloudSystem; SYSTEM_COUNT],
 }
 
 impl Default for GeneratedCloudUniforms {
@@ -599,8 +597,8 @@ pub struct GpuResources {
 
     pub textures: HashMap<(CelestialBody, Skin, TextureResolution), wgpu::TextureView>,
     pub cloud_textures: HashMap<TextureResolution, wgpu::TextureView>,
-    pub cloud_density: f32,
     pub generated_clouds: Option<Scenario>,
+    atmosphere: AtmosphereGpu,
     pub night_texture: Option<wgpu::TextureView>,
     pub star_texture: Option<wgpu::TextureView>,
     pub milky_way_texture: Option<wgpu::TextureView>,
@@ -818,6 +816,7 @@ impl GpuResources {
                 bgl_texture(7),
                 bgl_texture(8),
                 bgl_texture(9),
+                bgl_texture(10),
             ],
         });
         let sun_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -852,6 +851,7 @@ impl GpuResources {
                 bgl_sampler(3),
                 bgl_texture(4),
                 bgl_texture(5),
+                bgl_texture(6),
             ],
         });
 
@@ -1175,8 +1175,8 @@ impl GpuResources {
             sampler_clamp,
             textures: HashMap::new(),
             cloud_textures: HashMap::new(),
-            cloud_density: 1.0,
             generated_clouds: None,
+            atmosphere: AtmosphereGpu::new(device),
             night_texture: None,
             star_texture: None,
             milky_way_texture: None,
@@ -1273,13 +1273,15 @@ impl GpuResources {
         self.texture_gen += 1;
     }
 
-    fn generated_cloud_uniforms(&self) -> GeneratedCloudUniforms {
-        self.generated_clouds.as_ref().map_or_else(GeneratedCloudUniforms::default, |scenario| {
-            GeneratedCloudUniforms {
-                params: [1.0, scenario.active_count as f32, self.cloud_density, 0.0],
-                detail: scenario.detail,
-                systems: scenario.systems,
-            }
+    fn generated_cloud_uniforms(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Option<GeneratedCloudUniforms> {
+        let scenario = self.generated_clouds.as_ref()?;
+        self.atmosphere.prepare(queue, encoder, scenario);
+        Some(GeneratedCloudUniforms {
+            detail: scenario.detail,
         })
     }
 
@@ -1786,23 +1788,7 @@ impl GpuResources {
                     },
                     wgpu::BindGroupEntry {
                         binding: 10,
-                        resource: wgpu::BindingResource::TextureView(&self.dummy_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 11,
-                        resource: wgpu::BindingResource::TextureView(&self.dummy_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 12,
-                        resource: wgpu::BindingResource::TextureView(&self.dummy_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 13,
-                        resource: wgpu::BindingResource::TextureView(&self.dummy_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 14,
-                        resource: wgpu::BindingResource::TextureView(&self.dummy_view),
+                        resource: wgpu::BindingResource::TextureView(&self.atmosphere.view),
                     },
                 ],
             });
@@ -2075,14 +2061,18 @@ impl CallbackTrait for PlanetPaintCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         _sd: &ScreenDescriptor,
-        _enc: &mut wgpu::CommandEncoder,
+        encoder: &mut wgpu::CommandEncoder,
         res: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let start = web_time::Instant::now();
         let gpu = res.get_mut::<GpuResources>().unwrap();
         let mut uniforms = self.uniforms;
         if uniforms.flags_c[3] > 0.5 {
-            uniforms.generated_clouds = gpu.generated_cloud_uniforms();
+            if let Some(clouds) = gpu.generated_cloud_uniforms(queue, encoder) {
+                uniforms.generated_clouds = clouds;
+            } else {
+                uniforms.flags_c[3] = 0.0;
+            }
         }
         // Clipped callbacks may be prepared without painting. Never infer a view
         // from paint order, and release bind groups that retain replaced textures.
@@ -2168,6 +2158,10 @@ impl CallbackTrait for PlanetPaintCallback {
                         resource: wgpu::BindingResource::TextureView(
                             gpu.detail_previous_view.as_ref().unwrap_or(&gpu.dummy_view),
                         ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(&gpu.atmosphere.view),
                     },
                 ],
             });
@@ -2452,7 +2446,7 @@ impl CallbackTrait for MapPaintCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         _sd: &ScreenDescriptor,
-        _enc: &mut wgpu::CommandEncoder,
+        encoder: &mut wgpu::CommandEncoder,
         res: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let start = web_time::Instant::now();
@@ -2463,9 +2457,11 @@ impl CallbackTrait for MapPaintCallback {
         gpu.map_bind_groups
             .retain(|_, slot| slot.texture_gen == generation);
         let mut uniforms = MapUniforms::new(self.projection, self.bounds, self.detail);
-        uniforms.origin[3] = u8::from(self.show_simulated_clouds) as f32;
         if self.show_simulated_clouds {
-            uniforms.generated_clouds = gpu.generated_cloud_uniforms();
+            if let Some(clouds) = gpu.generated_cloud_uniforms(queue, encoder) {
+                uniforms.origin[3] = 1.0;
+                uniforms.generated_clouds = clouds;
+            }
         }
         if let Some(slot) = gpu.map_bind_groups.get(&self.view_id) {
             queue.write_buffer(&slot.ub, 0, bytemuck::bytes_of(&uniforms));
@@ -2509,6 +2505,10 @@ impl CallbackTrait for MapPaintCallback {
                     resource: wgpu::BindingResource::TextureView(
                         gpu.detail_previous_view.as_ref().unwrap_or(&gpu.dummy_view),
                     ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&gpu.atmosphere.view),
                 },
             ],
         });
@@ -2570,6 +2570,7 @@ struct Uniforms {
 @group(0) @binding(7) var t_stars: texture_2d<f32>;
 @group(0) @binding(8) var t_ring: texture_2d<f32>;
 @group(0) @binding(9) var t_detail_previous: texture_2d<f32>;
+@group(0) @binding(10) var t_weather: texture_2d<f32>;
 ",
 include_str!("weather/generated_clouds.wgsl"),
 "
@@ -2830,13 +2831,13 @@ fn sample_relative_detail(image: texture_2d<f32>, coordinates: vec4f, delta: vec
         color = mix(color, ATMO_COLOR * atmo_sun, rim);
     }
 
-    if u.flags_c.w > 0.5 && u.generated_clouds.params.x > 0.5 {
+    if u.flags_c.w > 0.5 {
         var light = 1.0;
         if show_day_night > 0.5 {
             light = smoothstep(-0.09, 0.08, sun_dot) * (0.23 + 0.77 * max(sun_dot, 0.0));
         }
-        let coverage = generated_cloud_fraction(vec2f(lat_ortho, lon_ortho));
-        color = apply_generated_clouds(color, coverage, light);
+        let tau = generated_optical_depth(vec2f(lat_ortho, lon_ortho));
+        color = apply_generated_clouds(color, tau, light);
     }
 
     if ring_in_front { color = mix(color, ring_color, ring_alpha); }
@@ -3131,11 +3132,12 @@ struct Uniforms {
     generated_clouds: GeneratedClouds,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
-@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(1) var samp_r: sampler;
 @group(0) @binding(2) var t_earth: texture_2d<f32>;
 @group(0) @binding(3) var samp_c: sampler;
 @group(0) @binding(4) var t_detail: texture_2d<f32>;
 @group(0) @binding(5) var t_detail_previous: texture_2d<f32>;
+@group(0) @binding(6) var t_weather: texture_2d<f32>;
 ",
 include_str!("weather/generated_clouds.wgsl"),
 "
@@ -3399,7 +3401,7 @@ fn sample_map_relative(image: texture_2d<f32>, coordinates: vec4f, delta: vec2f)
     let tu = (ll.y + 180.0) / 360.0;
     let tv = (90.0 - ll.x) / 180.0;
     let uv = vec2f(tu, tv);
-    var color = textureSampleLevel(t_earth, samp, uv, 0.0);
+    var color = textureSampleLevel(t_earth, samp_r, uv, 0.0);
     if u.proj_invscale.w > 0.5 {
         var detail: vec4f;
         var previous = vec4f(0.0);
@@ -3418,9 +3420,9 @@ fn sample_map_relative(image: texture_2d<f32>, coordinates: vec4f, delta: vec2f)
         detail = mix(previous, detail, u.proj_invscale.z);
         color = color * (1.0 - detail.a) + detail;
     }
-    if u.origin.w > 0.5 && u.generated_clouds.params.x > 0.5 {
-        let coverage = generated_cloud_fraction(radians(ll));
-        color = vec4f(apply_generated_clouds(color.rgb, coverage, 1.0), color.a);
+    if u.origin.w > 0.5 {
+        let tau = generated_optical_depth(radians(ll));
+        color = vec4f(apply_generated_clouds(color.rgb, tau, 1.0), color.a);
     }
     return color;
 }

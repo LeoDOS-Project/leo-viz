@@ -1,12 +1,13 @@
-use crate::{aoi::preview::Preview, config::PlanetConfig};
+use crate::config::PlanetConfig;
 use chrono::{DateTime, Utc};
 use eframe::egui;
 use leo_capture::{
     baseline::Options,
-    workload::{Acquisition, AcquisitionGenerator, Fulfilment, Illumination, Job},
+    workload::{Acquisition, AcquisitionGenerator, Fulfilment, Illumination},
 };
 use leo_sim::acquisition::CaptureProfile;
-use std::sync::{atomic::Ordering, Arc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::Ordering;
 
 pub(super) fn generator_controls(ui: &mut egui::Ui, g: &mut AcquisitionGenerator) {
     ui.collapsing("Acquisition requirements",|ui| {
@@ -68,9 +69,12 @@ pub(super) fn job_controls(ui: &mut egui::Ui, a: &mut Acquisition, cadence: f64)
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::capture_worker::{Command, Event, Initial, View, Worker};
+#[cfg(not(target_arch = "wasm32"))]
 use leo_capture::session::{Inputs, PreparationStage};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct Panel {
     options: Options,
     worker: Option<Worker>,
@@ -84,6 +88,7 @@ pub(super) struct Panel {
     show_scene: bool,
     stopped: bool,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for Panel {
     fn default() -> Self {
         Self {
@@ -104,6 +109,7 @@ impl Default for Panel {
         }
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Panel {
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(p) = &self.pending {
@@ -171,7 +177,6 @@ impl Panel {
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     fn start(&mut self, initial: Initial) {
         // Keep the old checkpoint/session available if loading or preparation fails.
         self.command(Command::Run(false));
@@ -252,7 +257,6 @@ impl Panel {
                 self.notice = Some("Saving at the next committed step…".into());
                 self.command(Command::Save(self.path.clone()));
             }
-            #[cfg(not(target_arch = "wasm32"))]
             if ui.button("Load checkpoint").clicked() {
                 self.start(Initial::Load(self.path.clone()));
             }
@@ -273,59 +277,6 @@ impl Panel {
             ui.small(n);
         }
     }
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        jobs: &[Job],
-        layers: &[Arc<Preview>],
-        compatible: bool,
-        _revision: u64,
-        planet: &PlanetConfig,
-        capture: CaptureProfile,
-        swath: f64,
-        start: f64,
-        epoch: DateTime<Utc>,
-    ) {
-        self.poll(ui.ctx());
-        egui::CollapsingHeader::new("Capture simulation").id_salt("capture-baseline").default_open(true).show(ui,|ui| {
-            ui.small("Unconstrained capture baseline. Storage is measured against capacity; no storage enforcement, processing, downlink, clouds or job dropping yet.");
-            ui.small("Use this baseline to test the workload against the selected constellation. Consistent timing alone does not guarantee revisit or full AOI coverage; polar night can also prevent daylight jobs.");
-            ui.collapsing("New run settings",|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let mut days=self.options.duration_s/86400.0;
-                    ui.label("Run horizon");if ui.add(egui::DragValue::new(&mut days).range(0.001..=30.0).speed(0.1).suffix(" days")).changed(){self.options.duration_s=days*86400.0;}
-                    let mut tb=self.options.storage_bytes_per_satellite as f64/1e12;
-                    ui.label("Storage/satellite");if ui.add(egui::DragValue::new(&mut tb).range(0.001..=10000.0).suffix(" TB")).changed(){self.options.storage_bytes_per_satellite=(tb*1e12).round() as u64;}
-                });
-                ui.horizontal_wrapped(|ui| {ui.label("Track step");ui.add(egui::DragValue::new(&mut self.options.step_s).range(0.05..=30.0).speed(0.5).suffix(" s"));});
-                ui.horizontal_wrapped(|ui| {ui.label("Polygon edge spacing");ui.add(egui::DragValue::new(&mut self.options.edge_km).range(0.05..=10.0).speed(0.1).suffix(" km"));});
-                ui.small("Halve step and edge spacing to check convergence. Mosaic tolerance: 1 part per million of geometric area.");
-                let no_deadline = jobs.iter().filter(|j| (j.acquisition.phase_hours+j.cadence_hours)*3600.0 > self.options.duration_s).count();
-                if no_deadline > 0 {
-                    ui.colored_label(egui::Color32::YELLOW, format!("{no_deadline} jobs have no deadline within this horizon. Their cadence feasibility will remain untested. Weekly jobs need at least 7 days; monthly jobs use a fixed 30-day cadence."));
-                }
-            });
-            #[cfg(not(target_arch="wasm32"))]
-            if ui.add_enabled(compatible&&!jobs.is_empty(),egui::Button::new("Start new capture run from setup")).clicked() {
-                match crate::revisit::capture_satellites(planet) {
-                    Err(e)=>self.error=Some(e),
-                    Ok(satellites)=> {
-                        self.start(Initial::New(Inputs {orbit_epoch_unix_s:epoch.timestamp_millis() as f64/1000.0,start_s:start,satellites,jobs:jobs.to_vec(),
-                            regions:layers.iter().flat_map(|p|p.capture_regions()).collect(),capture,swath_km:swath,options:self.options.clone()}));
-                    }
-                }
-            }
-            #[cfg(target_arch="wasm32")]
-            ui.small("Resumable capture runs require the native app.");
-            ui.small("New runs freeze the selected constellation, current epoch/positions, AOIs, jobs and sensor. Setup edits affect the next run. Loading restores the saved session, paused. The optional diagnostic map uses its own saved constellation and clock.");
-            #[cfg(not(target_arch="wasm32"))]
-            self.resource_controls(ui);
-            self.preparation_ui(ui);
-            self.controls(ui);
-            if let Some(v)=&self.view {meters(ui,v,self.stopped);}
-        });
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     fn resource_controls(&self, ui: &mut egui::Ui) {
         use leo_capture::resources as r;
         ui.collapsing("Native resource limits", |ui| {
@@ -426,6 +377,7 @@ impl Panel {
         true
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn preparation_message(p: &leo_capture::session::PreparationProgress) -> String {
     match p.stage {
         PreparationStage::ReadCheckpoint => format!(
@@ -454,6 +406,7 @@ fn preparation_message(p: &leo_capture::session::PreparationProgress) -> String 
         PreparationStage::Ready => "Session ready".into(),
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn meters(ui: &mut egui::Ui, v: &View, stopped: bool) {
     let m = &v.meters;
     let r = &v.report;
@@ -552,6 +505,7 @@ fn meters(ui: &mut egui::Ui, v: &View, stopped: bool) {
         }
     });
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn map(ui: &mut egui::Ui, v: &View) {
     use egui_plot::{Line, Plot, Points};
     ui.label("This is a longitude/latitude map of the capture session, not the setup globe.");
@@ -570,7 +524,7 @@ fn map(ui: &mut egui::Ui, v: &View) {
             let bounds = plot.plot_bounds();
             plot.points(
                 Points::new("AOIs", v.scene.anchors.as_slice())
-                    .radius(1.5)
+                    .radius(1.5_f32)
                     .color(egui::Color32::from_rgb(80, 130, 210)),
             );
             if bounds.width() < 30.0 {
@@ -583,7 +537,7 @@ fn map(ui: &mut egui::Ui, v: &View) {
                     plot.line(
                         Line::new("", ring.clone())
                             .color(egui::Color32::from_rgb(80, 130, 210))
-                            .width(1.0),
+                            .width(1.0_f32),
                     );
                 }
             }
@@ -607,19 +561,20 @@ fn map(ui: &mut egui::Ui, v: &View) {
                         plot.line(
                             Line::new("", segment)
                                 .color(egui::Color32::LIGHT_GREEN)
-                                .width(2.0),
+                                .width(2.0_f32),
                         );
                     }
                 }
             }
             plot.points(
                 Points::new("Satellites", v.positions.clone())
-                    .radius(3.0)
+                    .radius(3.0_f32)
                     .color(egui::Color32::GOLD),
             );
         });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl super::Panel {
     pub(crate) fn poll_capture(&mut self, ctx: &egui::Context) {
         self.baseline.poll(ctx);
@@ -630,7 +585,16 @@ impl super::Panel {
     pub(crate) fn capture_scene(&mut self, ctx: &egui::Context) -> bool {
         self.baseline.scene(ctx, false)
     }
+}
 
+// The browser can preview run settings and job deadlines without a session.
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+pub(super) struct Panel {
+    options: Options,
+}
+
+impl super::Panel {
     pub(crate) fn capture_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -640,18 +604,79 @@ impl super::Panel {
         start: f64,
         epoch: DateTime<Utc>,
     ) {
-        self.baseline.ui(
-            ui,
-            &self.jobs,
-            &self.layers,
-            self.compatible,
-            self.revision,
-            planet,
-            capture,
-            swath,
-            start,
-            epoch,
-        );
+        let panel = &mut self.baseline;
+        let jobs = &self.jobs;
+        #[cfg(not(target_arch = "wasm32"))]
+        panel.poll(ui.ctx());
+        #[cfg(target_arch = "wasm32")]
+        let _ = (planet, capture, swath, start, epoch);
+        egui::CollapsingHeader::new("Capture simulation")
+            .id_salt("capture-baseline")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.small("Unconstrained capture baseline. Storage is measured against capacity; no storage enforcement, processing, downlink, clouds or job dropping yet.");
+                ui.small("Use this baseline to test the workload against the selected constellation. Consistent timing alone does not guarantee revisit or full AOI coverage; polar night can also prevent daylight jobs.");
+                ui.collapsing("New run settings", |ui| {
+                    let options = &mut panel.options;
+                    ui.horizontal_wrapped(|ui| {
+                        let mut days = options.duration_s / 86400.0;
+                        ui.label("Run horizon");
+                        if ui.add(egui::DragValue::new(&mut days).range(0.001..=30.0).speed(0.1).suffix(" days")).changed() {
+                            options.duration_s = days * 86400.0;
+                        }
+                        let mut tb = options.storage_bytes_per_satellite as f64 / 1e12;
+                        ui.label("Storage/satellite");
+                        if ui.add(egui::DragValue::new(&mut tb).range(0.001..=10000.0).suffix(" TB")).changed() {
+                            options.storage_bytes_per_satellite = (tb * 1e12).round() as u64;
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Track step");
+                        ui.add(egui::DragValue::new(&mut options.step_s).range(0.05..=30.0).speed(0.5).suffix(" s"));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Polygon edge spacing");
+                        ui.add(egui::DragValue::new(&mut options.edge_km).range(0.05..=10.0).speed(0.1).suffix(" km"));
+                    });
+                    ui.small("Halve step and edge spacing to check convergence. Mosaic tolerance: 1 part per million of geometric area.");
+                    let no_deadline = jobs.iter().filter(|j| {
+                        (j.acquisition.phase_hours + j.cadence_hours) * 3600.0 > options.duration_s
+                    }).count();
+                    if no_deadline > 0 {
+                        ui.colored_label(egui::Color32::YELLOW, format!("{no_deadline} jobs have no deadline within this horizon. Their cadence feasibility will remain untested. Weekly jobs need at least 7 days; monthly jobs use a fixed 30-day cadence."));
+                    }
+                });
+                #[cfg(target_arch = "wasm32")]
+                ui.small("Resumable capture runs require the native app.");
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if ui.add_enabled(
+                        self.compatible && !jobs.is_empty(),
+                        egui::Button::new("Start new capture run from setup"),
+                    ).clicked() {
+                        match crate::revisit::capture_satellites(planet) {
+                            Err(e) => panel.error = Some(e),
+                            Ok(satellites) => panel.start(Initial::New(Inputs {
+                                orbit_epoch_unix_s: epoch.timestamp_millis() as f64 / 1000.0,
+                                start_s: start,
+                                satellites,
+                                jobs: jobs.to_vec(),
+                                regions: self.layers.iter().flat_map(|p| p.capture_regions()).collect(),
+                                capture,
+                                swath_km: swath,
+                                options: panel.options.clone(),
+                            })),
+                        }
+                    }
+                    ui.small("New runs freeze the selected constellation, current epoch/positions, AOIs, jobs and sensor. Setup edits affect the next run. Loading restores the saved session, paused. The optional diagnostic map uses its own saved constellation and clock.");
+                    panel.resource_controls(ui);
+                    panel.preparation_ui(ui);
+                    panel.controls(ui);
+                    if let Some(v) = &panel.view {
+                        meters(ui, v, panel.stopped);
+                    }
+                }
+            });
     }
 }
 

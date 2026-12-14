@@ -161,6 +161,7 @@ pub(crate) fn orbit_groups(p: &PlanetConfig) -> Result<Vec<(String, Vec<Orbit>)>
     Ok(result)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Freeze the same visible orbit selection for capture and feasibility checks.
 pub(crate) fn capture_satellites(p: &PlanetConfig) -> Result<Vec<leo_capture::session::Satellite>, String> {
     use leo_capture::session::{Orbit as CaptureOrbit, Satellite};

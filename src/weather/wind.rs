@@ -1,65 +1,16 @@
-//! A procedural wind field shared by generated clouds and the wind overlay.
+//! Illustrative tracers follow the velocity that transports the moist layers.
 
+use super::generated::Scenario;
 use crate::{globe_overlay, map_places::Scene, projection};
 use eframe::egui::{self, Color32, Mesh, Pos2, Shape};
 use egui_plot::{PlotBounds, PlotGeometry, PlotItem, PlotItemBase, PlotPoint, PlotTransform};
 use nalgebra::Vector3;
-use std::{
-    f64::consts::{PI, TAU},
-    ops::RangeInclusive,
-};
+use std::ops::RangeInclusive;
 
 const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653;
-const WAVE_SPEED: f64 = 0.09;
 const SEGMENTS: usize = 3;
 const STREAK_ALPHA: [u8; SEGMENTS + 1] = [8, 60, 115, 193];
 const TRACER_RADIANS_PER_SECOND: f64 = 0.079;
-
-/// A band of air meanders in latitude while moving east or west at a fixed
-/// angular rate. Positions depend directly on simulation time for timeline seeks.
-pub(super) struct FlowLine {
-    latitude: f64,
-    zonal_rate: f64,
-    amplitude: f64,
-}
-
-impl FlowLine {
-    pub(super) fn new(latitude: f64) -> Self {
-        Self {
-            latitude,
-            zonal_rate: Self::zonal_rate(latitude),
-            amplitude: 0.10 * latitude.cos().powi(2),
-        }
-    }
-
-    fn zonal_rate(latitude: f64) -> f64 {
-        let distance_from_equator = latitude.sin().hypot(0.055);
-        0.020 * (4.1 * distance_from_equator - 0.83).sin() + 0.006
-    }
-
-    /// Return [longitude, latitude] in radians at the requested time.
-    pub(super) fn position(&self, seed_lon: f64, hours: f64, travel_hours: f64) -> [f64; 2] {
-        let lon = (seed_lon + self.zonal_rate * travel_hours + PI).rem_euclid(TAU) - PI;
-        let lat = self.latitude + self.amplitude * self.phase(lon, phase_at(hours)).sin();
-        [lon, lat]
-    }
-
-    fn phase(&self, lon: f64, wave_phase: f64) -> f64 {
-        3.0 * lon + 0.9 * self.latitude - wave_phase
-    }
-
-    fn velocity(&self, [lon, lat]: [f64; 2], wave_phase: f64) -> [f64; 2] {
-        let east = lat.cos() * self.zonal_rate;
-        let north = self.amplitude
-            * (3.0 * self.zonal_rate - WAVE_SPEED)
-            * self.phase(lon, wave_phase).cos();
-        [east, north]
-    }
-}
-
-fn phase_at(hours: f64) -> f64 {
-    (WAVE_SPEED * hours).rem_euclid(TAU)
-}
 
 #[derive(Clone, Default)]
 struct Tracers {
@@ -90,19 +41,11 @@ impl Tracers {
     }
 }
 
-fn wind_tangent(point: Vector3<f64>, wave_phase: f64) -> Vector3<f64> {
+fn wind_tangent(point: Vector3<f64>, scenario: &Scenario) -> Vector3<f64> {
     let lon = (-point.z).atan2(point.x);
     let lat = point.y.atan2(point.x.hypot(point.z));
-    // Invert the meander to recover the flow band at this position.
-    let mut band = lat;
-    for _ in 0..3 {
-        let (s, c) = (3.0 * lon + 0.9 * band - wave_phase).sin_cos();
-        let (sin_band, cos_band) = band.sin_cos();
-        let amplitude = 0.10 * cos_band * cos_band;
-        let derivative = 1.0 - 0.20 * sin_band * cos_band * s + 0.9 * amplitude * c;
-        band -= (band + amplitude * s - lat) / derivative;
-    }
-    let [east, north] = FlowLine::new(band).velocity([lon, lat], wave_phase);
+    let [u, v] = scenario.wind(lon as f32, lat as f32);
+    let [east, north] = [f64::from(u), f64::from(v)];
     let (sl, cl) = lon.sin_cos();
     east * Vector3::new(-sl, 0.0, -cl)
         + north * Vector3::new(-point.y * cl, lat.cos(), point.y * sl)
@@ -133,9 +76,9 @@ fn add_streak_segment(mesh: &mut Mesh, a: Pos2, b: Pos2, colors: [Color32; 2]) {
     mesh.add_triangle(first + 4, first + 2, first + 5);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Clock {
-    pub seconds: f64,
+    pub scenario: Scenario,
     pub playing: bool,
 }
 
@@ -158,10 +101,9 @@ impl Overlay {
 impl PlotItem for Overlay {
     fn shapes(&self, ui: &egui::Ui, transform: &PlotTransform, shapes: &mut Vec<Shape>) {
         let clip = transform.frame().intersect(ui.clip_rect());
-        if !self.clock.seconds.is_finite() || !clip.is_positive() {
+        if !clip.is_positive() {
             return;
         }
-        let wave_phase = phase_at(self.clock.seconds / 3_600.0);
         let tracer_id = ui.id().with("wind-tracers");
         let mut tracers = ui
             .ctx()
@@ -186,7 +128,7 @@ impl PlotItem for Overlay {
         let colors =
             STREAK_ALPHA.map(|alpha| Color32::from_rgba_unmultiplied(161, 231, 211, alpha));
         for point in &mut tracers.points[..count] {
-            let tangent = wind_tangent(*point, wave_phase);
+            let tangent = wind_tangent(*point, &self.clock.scenario);
             let speed = tangent.norm();
             if speed <= 1e-6 {
                 continue;
@@ -200,7 +142,7 @@ impl PlotItem for Overlay {
             };
             // Continue from the preceding rendered position. Near calm air,
             // taper the travel to avoid jumping when the direction reverses.
-            let angle = travel * streak_scale * (speed / 0.002).min(1.0);
+            let angle = travel * streak_scale * (speed / 2.0).min(1.0);
             let positions: [Vector3<f64>; SEGMENTS + 1] = std::array::from_fn(|segment| {
                 let trail = (SEGMENTS - segment) as f64 / SEGMENTS as f64;
                 along_surface(*point, direction, angle - trail * streak_scale * 0.023)
@@ -279,19 +221,11 @@ mod tests {
     use nalgebra::Matrix3;
 
     #[test]
-    fn wind_direction_matches_position_changes_through_a_longitude_wrap() {
-        for band in [0.0, 0.5, -0.5, 1.4] {
-            let flow = FlowLine::new(band);
-            let step = 0.0001;
-            let hours = -42.0;
-            let start = flow.position(PI, hours, 0.0);
-            let end = flow.position(PI, hours + step, step);
-            let east = ((end[0] - start[0] + PI).rem_euclid(TAU) - PI) * start[1].cos();
-            let north = end[1] - start[1];
-            let [expected_east, expected_north] = flow.velocity(start, phase_at(hours));
-            assert!((expected_east - east / step).abs() < 1e-6);
-            assert!((expected_north - north / step).abs() < 1e-6);
-        }
+    fn tracers_use_the_velocity_of_the_moisture_field() {
+        let scenario = Scenario::new(0.);
+        let v = wind_tangent(Vector3::x(), &scenario);
+        let [east, north, _, _] = scenario.air(0., 0.);
+        assert_eq!(v, Vector3::new(0., north as f64, -(east as f64)));
     }
 
     #[test]
@@ -320,7 +254,7 @@ mod tests {
                     Overlay::new(
                         scene,
                         Clock {
-                            seconds,
+                            scenario: Scenario::new(seconds),
                             playing: false,
                         },
                     )

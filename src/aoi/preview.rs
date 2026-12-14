@@ -309,6 +309,7 @@ impl Preview {
             gpu.triangles.len()
         ));
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn capture_regions(&self) -> Vec<leo_capture::geometry::Region> {
         self.aois
             .iter()
@@ -448,12 +449,14 @@ impl Preview {
         bounds.iter().all(|v| v.is_finite()).then_some(bounds)
     }
 
-    pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
+    #[cfg(test)]
+    pub(crate) fn from_json(bytes: &[u8]) -> Result<Self, String> {
         let doc: Document =
             serde_json::from_slice(bytes).map_err(|e| format!("Invalid AOI response: {e}"))?;
         Self::from_document(doc)
     }
 
+    #[cfg(test)]
     pub(super) fn from_document(doc: Document) -> Result<Self, String> {
         doc.validate()?;
         let mut preview = Self::empty(doc.config.count, doc.config.seed);

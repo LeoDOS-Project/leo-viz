@@ -4260,8 +4260,8 @@ impl ViewerState {
         let show_sun = settings.show_sun;
         let on_earth = render_planet && celestial_body == CelestialBody::Earth;
         let weather_time = crate::weather::clock_seconds(self.start_timestamp, time);
-        let wind_time = (on_earth && settings.show_wind).then_some(crate::weather::wind::Clock {
-            seconds: weather_time,
+        let wind_time = (on_earth && settings.show_wind).then(|| crate::weather::wind::Clock {
+            scenario: self.weather.timeline.scenario(weather_time),
             playing: settings.animate,
         });
         let show_simulated_clouds = on_earth
@@ -4273,9 +4273,6 @@ impl ViewerState {
             && self.tabs[tab_idx].planets.iter().position(|planet| {
                 planet.celestial_body == CelestialBody::Earth
             }) == Some(planet_idx);
-        let cloud_amount = settings.cloud_amount;
-        let cloud_density = settings.cloud_density;
-        let cloud_size = settings.cloud_size;
         let show_stars = settings.show_stars;
         let show_devices = settings.show_devices;
         let show_borders = settings.show_borders;
@@ -4334,13 +4331,13 @@ impl ViewerState {
                         pushbroom_settings,
                         planet_radius,
                     ) {
+                        let scenario = self.weather.timeline.scenario(weather_time);
                         self.weather.measure_footprint(
                             tab_idx,
                             name,
                             &strip,
                             pushbroom_settings.swath_km,
-                            &crate::weather::generated::Scenario::new(weather_time, cloud_amount, cloud_size),
-                            cloud_density,
+                            &scenario,
                         );
                     } else {
                         self.weather.footprint = None;

@@ -3,7 +3,7 @@ use super::workload::{Generator, Job};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use leo_sim::acquisition::CaptureProfile;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::Read;
 
 #[derive(Serialize, Deserialize)]
 pub struct Document {
@@ -96,6 +96,8 @@ impl Document {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+
         let bytes = self.encode()?;
         let temp = path.with_extension("json.gz.tmp");
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

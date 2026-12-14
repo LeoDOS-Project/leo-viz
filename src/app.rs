@@ -804,15 +804,14 @@ impl eframe::App for App {
     fn ui(&mut self, _ui: &mut egui::Ui, _frame: &mut eframe::Frame) {}
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.viewer.aoi_generator.jobs.poll_capture(ctx);
-        // Fast-forward owns a frozen capture session and needs no orbital scene,
-        // overlays, renderer callbacks or preview physics until it completes.
-        if self.viewer.aoi_generator.jobs.capture_fast_forward_ui(ctx) {
-            return;
-        }
-
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.viewer.aoi_generator.jobs.poll_capture(ctx);
+            // Fast-forward owns a frozen session. Skip the orbital scene and preview physics.
+            if self.viewer.aoi_generator.jobs.capture_fast_forward_ui(ctx) {
+                return;
+            }
+
             let interactive = ctx.input(|i| {
                 i.pointer.any_down()
                     || i.pointer.delta().length_sq() > 0.0
@@ -3052,16 +3051,13 @@ impl eframe::App for App {
             viewer.weather.footprint = None;
         }
         if let Some(rs) = &viewer.render_state {
+            // Complete any Clock seek before taking the renderer lock.
+            let scenario = show_clouds.then(|| {
+                let time = crate::weather::clock_seconds(viewer.start_timestamp, tab.settings.time);
+                viewer.weather.timeline.scenario(time)
+            });
             if let Some(gpu) = rs.renderer.write().callback_resources.get_mut::<GpuResources>() {
-                gpu.generated_clouds = show_clouds.then(|| {
-                    let time = crate::weather::clock_seconds(viewer.start_timestamp, tab.settings.time);
-                    crate::weather::generated::Scenario::new(
-                        time,
-                        tab.settings.cloud_amount,
-                        tab.settings.cloud_size,
-                    )
-                });
-                gpu.cloud_density = tab.settings.cloud_density;
+                gpu.generated_clouds = scenario;
             }
         }
 
@@ -3092,7 +3088,11 @@ impl eframe::App for App {
         dock_style.tab_bar.hline_color = egui::Color32::TRANSPARENT;
         dock_style.tab_bar.show_scroll_bar_on_overflow = false;
         let dock = DockArea::new(&mut self.dock_state).style(dock_style);
-        if !self.viewer.aoi_generator.jobs.capture_scene(ctx) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let capture_scene = self.viewer.aoi_generator.jobs.capture_scene(ctx);
+        #[cfg(target_arch = "wasm32")]
+        let capture_scene = false;
+        if !capture_scene {
             dock.show(ctx, &mut self.viewer);
             crate::map_places::poll(ctx);
         }

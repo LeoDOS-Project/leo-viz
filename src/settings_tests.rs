@@ -238,9 +238,10 @@ fn weather_controls_leave_clock_and_pushbroom_settings_alone() {
     click_settings(&mut app, &ctx, "Simulated wind");
     let labels = settings_frame(&mut app, &ctx, Vec::new());
     assert!(rect(&labels, "Wind").top() > rect(&labels, "Clouds").top());
-    assert!(rect(&labels, "Cloud density").top() > rect(&labels, "Cloud cover").top());
-    assert!(rect(&labels, "Cloud size").top() > rect(&labels, "Cloud density").top());
-    for unwanted in ["Play clouds", "Play wind", "Show pushbroom sweeps", "Cloud opacity", "Source"] {
+    for unwanted in [
+        "Cloud density", "Cloud amount", "Cloud size", "Play clouds", "Play wind",
+        "Show pushbroom sweeps", "Cloud opacity", "Source",
+    ] {
         assert!(!labels.iter().any(|(label, _)| label == unwanted), "{unwanted}");
     }
     let settings = &app.viewer.tabs[0].settings;
@@ -254,15 +255,15 @@ fn weather_controls_leave_clock_and_pushbroom_settings_alone() {
 fn weather_reports_generated_global_coverage_below_the_cloud_toggle() {
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
-    app.viewer.tabs[0].settings.cloud_amount = 1.0;
     click_settings(&mut app, &ctx, "Cloud cover");
     let labels = settings_frame(&mut app, &ctx, Vec::new());
     let (label, coverage) = labels.iter().find(|(label, _)| label.starts_with("Coverage ")).unwrap();
     assert_ne!(label, "Coverage 100%");
     assert!(coverage.top() > rect(&labels, "Cloud cover").top());
-    app.viewer.tabs[0].settings.cloud_amount = 0.0;
+    assert_ne!(label, "Coverage 0%");
+    click_settings(&mut app, &ctx, "Cloud cover");
     let labels = settings_frame(&mut app, &ctx, Vec::new());
-    assert!(labels.iter().any(|(label, _)| label == "Coverage 0%"));
+    assert!(!labels.iter().any(|(label, _)| label.starts_with("Coverage ")));
 }
 
 #[test]

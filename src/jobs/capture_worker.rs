@@ -133,7 +133,6 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 fn stopped_message(context: &str, error: &str) -> String {
     format!("Capture worker stopped while {context}: {error}. Displayed counters are from the last completed update, not this worker failure. Reload a checkpoint to resume.")
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl Worker {
     pub fn spawn(initial: Initial, speed: f64) -> Self {
         Self::spawn_with_memory_check(initial, speed, leo_capture::resources::check_memory)
@@ -197,7 +196,6 @@ impl Worker {
         }
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
 fn run(
     initial: Initial,
     mut speed: f64,
@@ -419,7 +417,7 @@ fn run(
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 pub(super) mod tests {
     use super::*;
     pub(crate) fn inputs() -> Inputs {
@@ -561,7 +559,7 @@ pub(super) mod tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod orbit_checkpoint_tests {
     use super::*;
     #[test]

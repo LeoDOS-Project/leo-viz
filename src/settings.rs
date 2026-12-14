@@ -8,39 +8,24 @@ use chrono::{Duration, Local, Utc};
 use eframe::egui;
 use nalgebra::Matrix3;
 
-fn cloud_controls(
+fn cloud_report(
     ui: &mut egui::Ui,
-    settings: &mut crate::config::TabSettings,
+    settings: &crate::config::TabSettings,
     weather: &mut crate::weather::Weather,
     tab: usize,
     start: chrono::DateTime<Utc>,
 ) {
-    use crate::weather::generated::{formation_count, CLOUD_SIZE_RANGE, SYSTEM_COUNT};
-
     let time = crate::weather::clock_seconds(start, settings.time);
-    let coverage = 100.0 * weather.coverage(time, settings.cloud_amount, settings.cloud_size);
+    let coverage = 100.0 * weather.coverage(time);
     ui.label(format!("Coverage {coverage:.0}%"))
-        .on_hover_text("Estimated share of Earth's surface under cloud.");
-    let mut count = formation_count(settings.cloud_amount);
-    if ui.add(egui::Slider::new(&mut count, 0..=SYSTEM_COUNT).text("Cloud amount"))
-        .on_hover_text("Set the number of cloud formations.")
-        .changed()
-    {
-        settings.cloud_amount = count as f32 / SYSTEM_COUNT as f32;
-    }
-    ui.add(egui::Slider::new(&mut settings.cloud_density, 0.25..=2.5)
-        .text("Cloud density").fixed_decimals(2))
-        .on_hover_text("Scale the clouds' optical depth. Denser clouds block more light.");
-    ui.add(egui::Slider::new(&mut settings.cloud_size, CLOUD_SIZE_RANGE)
-        .text("Cloud size").fixed_decimals(2).suffix("×"))
-        .on_hover_text("Scale the width and length of each formation.");
+        .on_hover_text("Equal-area samples with visible optical depth ≥ 0.3. Updated every five simulated minutes.");
     if let Some(report) = weather.footprint.as_ref()
         .filter(|report| settings.pushbroom.enabled && report.tab == tab)
     {
         ui.small(&report.name);
         let blocked = 100.0 * report.blocked;
         ui.label(format!("Light blocked {blocked:.0}%"))
-            .on_hover_text("Estimated attenuation by clouds across the recent imaging strip.");
+            .on_hover_text("Estimated direct visible light lost through the simulated liquid cloud column across the current strip.");
     }
 }
 
@@ -452,10 +437,10 @@ impl ViewerState {
                             has_earth,
                             egui::Checkbox::new(&mut tab.settings.show_simulated_clouds, "Cloud cover"),
                         )
-                        .on_hover_text("Show cloud cover for the simulation time.")
+                        .on_hover_text("Synthetic weather driven by the Clock. This is not a forecast.")
                         .on_disabled_hover_text("Available for Earth only");
                         if has_earth && tab.settings.show_simulated_clouds {
-                            cloud_controls(ui, &mut tab.settings, &mut self.weather, active, self.start_timestamp);
+                            cloud_report(ui, &tab.settings, &mut self.weather, active, self.start_timestamp);
                         }
                     });
                     wind_controls(ui, &mut tab.settings, has_earth);

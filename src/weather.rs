@@ -1,6 +1,8 @@
 //! Coverage and optical imaging estimates for generated weather.
 
+mod atmosphere;
 pub(crate) mod generated;
+pub(crate) mod gpu;
 pub(crate) mod wind;
 
 const COVERAGE_INTERVAL_SECONDS: f64 = 300.0;
@@ -11,7 +13,8 @@ pub(crate) fn clock_seconds(start: chrono::DateTime<chrono::Utc>, elapsed: f64) 
 
 #[derive(Default)]
 pub(crate) struct Weather {
-    coverage: Option<((i64, usize, f32), f64)>,
+    pub timeline: atmosphere::Timeline,
+    coverage: Option<(i64, f64)>,
     pub footprint: Option<FootprintCloudCover>,
 }
 
@@ -22,19 +25,19 @@ pub(crate) struct FootprintCloudCover {
 }
 
 impl Weather {
-    pub(crate) fn coverage(&mut self, time: f64, amount: f32, size: f32) -> f64 {
+    pub(crate) fn coverage(&mut self, time: f64) -> f64 {
         let step = (time / COVERAGE_INTERVAL_SECONDS).floor() as i64;
-        let key = (step, generated::formation_count(amount), size);
         if let Some((cached_key, coverage)) = self.coverage {
-            if cached_key == key {
+            if cached_key == step {
                 return coverage;
             }
         }
 
         const LATITUDE_BANDS: u32 = 45;
         const LONGITUDES: u32 = 90;
-        let scenario =
-            generated::Scenario::new(step as f64 * COVERAGE_INTERVAL_SECONDS, amount, size);
+        let scenario = self
+            .timeline
+            .scenario(step as f64 * COVERAGE_INTERVAL_SECONDS);
         let mut cloudy = 0.0;
         // Uniform spacing in sin(latitude) gives each sample the same area.
         for row in 0..LATITUDE_BANDS {
@@ -43,11 +46,11 @@ impl Weather {
             let offset = if row % 2 == 0 { 0.25 } else { 0.75 };
             for col in 0..LONGITUDES {
                 let lon = (f64::from(col) + offset) * 360.0 / f64::from(LONGITUDES) - 180.0;
-                cloudy += f64::from(scenario.coverage_at(lon, lat));
+                cloudy += f64::from(scenario.optical_depth(lon, lat) >= 0.3);
             }
         }
         let coverage = cloudy / f64::from(LATITUDE_BANDS * LONGITUDES);
-        self.coverage = Some((key, coverage));
+        self.coverage = Some((step, coverage));
         coverage
     }
 
@@ -58,12 +61,11 @@ impl Weather {
         strip: &crate::pushbroom::ImageStrip,
         width_km: f64,
         scenario: &generated::Scenario,
-        density: f32,
     ) {
         let mut blocked = 0.0;
         let mut count = 0;
         strip.surface_samples(width_km, |lon, lat| {
-            let depth = scenario.optical_depth(lon, lat) * density;
+            let depth = scenario.optical_depth(lon, lat);
             blocked += f64::from(-(-depth).exp_m1());
             count += 1;
         });
@@ -80,18 +82,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn coverage_changes_over_time_and_increases_with_cloud_amount() {
+    fn coverage_tracks_the_clock_and_reuses_the_current_interval() {
         let mut weather = Weather::default();
         let observations =
-            [0.0, 24.0, 48.0, 96.0, 168.0].map(|hours| weather.coverage(hours * 3_600.0, 0.5, 1.0));
+            [0.0, 2.0, 4.0, 7.0, 168.0].map(|hours| weather.coverage(hours * 3_600.0));
         let low = observations.into_iter().fold(1.0_f64, f64::min);
         let high = observations.into_iter().fold(0.0_f64, f64::max);
         assert!(
-            low > 0.0 && high < 1.0 && high - low > 0.035,
+            low > 0.35 && high < 0.90 && high - low > 0.01,
             "{observations:?}"
         );
-        let maximum_count = weather.coverage(0.0, 1.0, 1.0);
-        assert!(maximum_count > observations[0] && maximum_count < 0.90);
-        assert!(weather.coverage(0.0, 0.5, 1.25) > observations[0]);
+        assert_eq!(weather.coverage(299.), observations[0]);
+        assert_eq!(weather.coverage(0.), observations[0]);
     }
 }

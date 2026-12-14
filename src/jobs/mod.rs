@@ -1,5 +1,6 @@
 //! Job configuration and steady averages, separate from infrastructure scheduling.
 mod capture_ui;
+#[cfg(not(target_arch = "wasm32"))]
 mod capture_worker;
 pub(crate) mod model;
 mod worker;

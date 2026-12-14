@@ -155,7 +155,9 @@ pub(crate) struct ImageLine {
 #[derive(Clone)]
 pub(crate) struct ImageStrip {
     pub lines: Vec<ImageLine>,
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub time: f64,
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub source: u64,
 }
 
@@ -258,7 +260,9 @@ impl History {
         }
         (distance > 0.001).then_some(ImageStrip {
             lines,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
             time: track.head.time,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
             source,
         })
     }
