@@ -30,11 +30,7 @@ pub(crate) struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self {
-            names: true,
-            borders: true,
-            parks: true,
-        }
+        Self::disabled()
     }
 }
 

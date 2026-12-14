@@ -86,6 +86,7 @@ fn flags() -> View3DFlags {
         show_sun: false,
         earth_fixed_camera: true,
         show_clouds: false,
+        show_simulated_clouds: false,
         show_day_night: false,
         show_city_lights: false,
         show_stars: false,
@@ -130,6 +131,7 @@ fn frame(
                 Draw3dInput {
                     map_places: crate::map_places::Settings::disabled(),
                     map_requests: false,
+                    wind_time: None,
                     search_highlight: None,
                     selected_aoi: None,
                     observation_sampler: sampler,

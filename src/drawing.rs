@@ -1376,6 +1376,7 @@ pub struct Draw3dInput<'a> {
     pub detail_bounds: Option<DetailLayer>,
     pub map_places: crate::map_places::Settings,
     pub map_requests: bool,
+    pub wind_time: Option<crate::weather::wind::Clock>,
     pub geo_borders: &'a [Vec<(f64, f64)>],
     pub geo_cities: &'a [CityLabel],
     pub conjunction_lines: &'a [(ConjunctionInfo, f64)],
@@ -1443,6 +1444,7 @@ pub fn draw_3d_view(
         detail_bounds,
         map_places,
         map_requests,
+        wind_time,
         geo_borders,
         geo_cities,
         conjunction_lines,
@@ -1510,6 +1512,7 @@ pub fn draw_3d_view(
         show_sun,
         earth_fixed_camera,
         show_clouds,
+        show_simulated_clouds,
         show_day_night,
         show_city_lights,
         show_stars,
@@ -1626,7 +1629,8 @@ pub fn draw_3d_view(
                 has_rings_f,
                 ring_inner,
             ],
-            flags_c: [ring_outer, adams, eps, 0.0],
+            flags_c: [ring_outer, adams, eps, u8::from(show_simulated_clouds) as f32],
+            generated_clouds: Default::default(),
         };
 
         let callback = egui_wgpu::Callback::new_paint_callback(
@@ -2566,6 +2570,16 @@ pub fn draw_3d_view(
         } else {
             rotation * *body_rotation
         };
+        if let Some(wind_time) = wind_time {
+            plot_ui.add(crate::weather::wind::Overlay::new(
+                crate::map_places::Scene::Globe {
+                    rotation: surface_rotation,
+                    radius: planet_radius,
+                    polar_scale: 1.0 - flattening,
+                },
+                wind_time,
+            ));
+        }
         if map_places.any() && body_key.0 == CelestialBody::Earth {
             plot_ui.add(crate::map_places::Overlay::new(
                 crate::map_places::Scene::Globe {
@@ -6315,6 +6329,7 @@ pub fn draw_map_view(
     gpu_available: bool,
     projection_kind: crate::projection::ProjectionKind,
     detail: Option<DetailLayer>,
+    show_simulated_clouds: bool,
     generated_aois: &[(&Arc<crate::aoi::preview::Preview>, f32, f32)],
     selected_aoi: Option<(&Arc<crate::aoi::preview::Preview>, usize)>,
     areas_of_interest: &[AreaOfInterest],
@@ -6323,6 +6338,7 @@ pub fn draw_map_view(
     search_highlight: Option<&crate::location_search::Place>,
     map_places: crate::map_places::Settings,
     map_requests: bool,
+    wind_time: Option<crate::weather::wind::Clock>,
 ) -> [f64; 4] {
     let (xmin, xmax) = proj.x_range();
     let (ymin, ymax) = proj.y_range();
@@ -6351,6 +6367,12 @@ pub fn draw_map_view(
             plot_ui.set_plot_bounds(egui_plot::PlotBounds::from_min_max(
                 [xmin, ymin],
                 [xmax, ymax],
+            ));
+        }
+        if let Some(wind_time) = wind_time {
+            plot_ui.add(crate::weather::wind::Overlay::new(
+                crate::map_places::Scene::Map(projection_kind),
+                wind_time,
             ));
         }
         if map_places.any() {
@@ -6785,7 +6807,13 @@ pub fn draw_map_view(
             background,
             egui_wgpu::Callback::new_paint_callback(
                 *response.transform.frame(),
-                MapPaintCallback::new(ui.id().with((id, "map")), projection_kind, bounds, detail),
+                MapPaintCallback::new(
+                    ui.id().with((id, "map")),
+                    projection_kind,
+                    bounds,
+                    detail,
+                    show_simulated_clouds,
+                ),
             ),
         );
     }
@@ -6916,6 +6944,7 @@ mod map_camera_tests {
                     true,
                     projection,
                     None,
+                    false,
                     &[],
                     None,
                     &[],
@@ -6926,6 +6955,7 @@ mod map_camera_tests {
                     None,
                     crate::map_places::Settings::disabled(),
                     false,
+                    None,
                 );
                 let transform = egui_plot::PlotMemory::load(ctx, plot_id)
                     .unwrap()

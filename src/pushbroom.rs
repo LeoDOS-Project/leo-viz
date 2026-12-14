@@ -146,14 +146,12 @@ pub(crate) struct History {
     sources: HashMap<usize, Vec<u64>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(crate) struct ImageLine {
     pub edges: [Vector; 2],
     pub distance_km: f64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(crate) struct ImageStrip {
     pub lines: Vec<ImageLine>,
@@ -161,8 +159,33 @@ pub(crate) struct ImageStrip {
     pub source: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl History {
+    pub fn selected_image_strip(
+        &self,
+        constellations: &[DrawConstellationData],
+        cameras: &[crate::config::SatelliteCamera],
+        settings: Settings,
+        radius: f64,
+    ) -> Option<(String, ImageStrip)> {
+        let camera = cameras.last();
+        let selected = camera.and_then(|camera| {
+            constellations.iter().filter(|data| data.4 == camera.constellation_idx)
+                .find_map(|data| {
+                    data.1.iter()
+                        .find(|sat| sat.plane == camera.plane && sat.sat_index == camera.sat_index)
+                        .map(|sat| (data, sat))
+                })
+        });
+        let (data, sat) = selected.or_else(|| {
+            constellations.iter().find_map(|data| data.1.first().map(|sat| (data, sat)))
+        })?;
+        let strip = self.image_strip(data.4, sat.plane, sat.sat_index, settings, radius)?;
+        let name = sat.name.clone().unwrap_or_else(|| {
+            format!("{} · P{} S{}", data.5, sat.plane + 1, sat.sat_index + 1)
+        });
+        Some((name, strip))
+    }
+
     pub fn image_strip(
         &self,
         source_index: usize,
@@ -238,6 +261,40 @@ impl History {
             time: track.head.time,
             source,
         })
+    }
+}
+
+impl ImageStrip {
+    pub fn surface_samples(&self, width_km: f64, mut visit: impl FnMut(f64, f64)) {
+        let Some(last) = self.lines.last().filter(|line| self.lines.len() >= 2 && line.distance_km > 0.0) else {
+            return;
+        };
+        let length = last.distance_km;
+        // Uniform spacing along and across the strip approximates equal-area samples.
+        let rows = (length / 3.5).ceil().clamp(1.0, 192.0) as usize;
+        let cols = (width_km / 3.5).ceil().clamp(1.0, 64.0) as usize;
+        let mut segment = 0;
+        for row in 0..rows {
+            let distance = length * (row as f64 + 0.5) / rows as f64;
+            while segment + 2 < self.lines.len() && self.lines[segment + 1].distance_km <= distance {
+                segment += 1;
+            }
+            let a = &self.lines[segment];
+            let b = &self.lines[segment + 1];
+            let along = (distance - a.distance_km) / (b.distance_km - a.distance_km);
+            let edges: [Vector; 2] = std::array::from_fn(|side| {
+                std::array::from_fn(|axis| {
+                    a.edges[side][axis] * (1.0 - along) + b.edges[side][axis] * along
+                })
+            });
+            for col in 0..cols {
+                let across = (col as f64 + 0.5) / cols as f64;
+                let [x, y, z]: Vector = std::array::from_fn(|axis| {
+                    edges[0][axis] * (1.0 - across) + edges[1][axis] * across
+                });
+                visit((-z).atan2(x).to_degrees(), y.atan2(x.hypot(z)).to_degrees());
+            }
+        }
     }
 }
 

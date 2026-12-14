@@ -102,7 +102,14 @@ fn planet_settings_group_rendering_and_application_controls() {
         "Rendering",
         "Projection:",
         "Texture:",
+        "Static clouds",
         "ESRI Tiles",
+        "Place names",
+        "Weather",
+        "Clouds",
+        "Cloud cover",
+        "Wind",
+        "Simulated wind",
         "Application",
         "None",
         "Earth Observation",
@@ -116,8 +123,11 @@ fn planet_settings_group_rendering_and_application_controls() {
     }
     assert!(rect(&labels, "Rendering").left() > rect(&labels, "Display:").left());
     assert!(rect(&labels, "Projection:").left() > rect(&labels, "Rendering").left());
+    assert!(rect(&labels, "Clouds").left() > rect(&labels, "Weather").left());
+    assert!(rect(&labels, "Cloud cover").left() > rect(&labels, "Clouds").left());
     for section in [
         "Clock",
+        "Weather",
         "Application",
         "Camera",
         "Constellations",
@@ -215,6 +225,47 @@ fn clock_controls_update_only_the_active_view() {
 }
 
 #[test]
+fn weather_controls_leave_clock_and_pushbroom_settings_alone() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let initial = &mut app.viewer.tabs[0].settings;
+    initial.animate = false;
+    initial.time = 1234.0;
+    initial.speed = -3600.0;
+    assert!(!initial.pushbroom.enabled);
+
+    click_settings(&mut app, &ctx, "Cloud cover");
+    click_settings(&mut app, &ctx, "Simulated wind");
+    let labels = settings_frame(&mut app, &ctx, Vec::new());
+    assert!(rect(&labels, "Wind").top() > rect(&labels, "Clouds").top());
+    assert!(rect(&labels, "Cloud density").top() > rect(&labels, "Cloud cover").top());
+    assert!(rect(&labels, "Cloud size").top() > rect(&labels, "Cloud density").top());
+    for unwanted in ["Play clouds", "Play wind", "Show pushbroom sweeps", "Cloud opacity", "Source"] {
+        assert!(!labels.iter().any(|(label, _)| label == unwanted), "{unwanted}");
+    }
+    let settings = &app.viewer.tabs[0].settings;
+    assert!(settings.show_wind && settings.show_simulated_clouds);
+    assert!(!settings.animate && !settings.pushbroom.enabled);
+    assert_eq!(settings.time, 1234.0);
+    assert_eq!(settings.speed, -3600.0);
+}
+
+#[test]
+fn weather_reports_generated_global_coverage_below_the_cloud_toggle() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    app.viewer.tabs[0].settings.cloud_amount = 1.0;
+    click_settings(&mut app, &ctx, "Cloud cover");
+    let labels = settings_frame(&mut app, &ctx, Vec::new());
+    let (label, coverage) = labels.iter().find(|(label, _)| label.starts_with("Coverage ")).unwrap();
+    assert_ne!(label, "Coverage 100%");
+    assert!(coverage.top() > rect(&labels, "Cloud cover").top());
+    app.viewer.tabs[0].settings.cloud_amount = 0.0;
+    let labels = settings_frame(&mut app, &ctx, Vec::new());
+    assert!(labels.iter().any(|(label, _)| label == "Coverage 0%"));
+}
+
+#[test]
 fn camera_fields_and_direction_buttons_use_separate_rows() {
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
@@ -262,6 +313,8 @@ fn planet_sections_are_not_shown_in_other_display_modes() {
         assert!(labels.iter().any(|(text, _)| text == "Display:"));
         for section in [
             "Rendering",
+            "Weather",
+            "Clouds",
             "Application",
             "Camera",
             "Constellations",
@@ -323,22 +376,22 @@ fn esri_control_uses_the_active_tab_and_preserves_texture_fallback() {
 fn geographic_overlay_controls_are_per_view_and_earth_only() {
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
-    assert!(app.viewer.tabs[0].settings.map_places.names);
+    assert!(!app.viewer.tabs[0].settings.map_places.any());
     click_settings(&mut app, &ctx, "Place names");
-    assert!(!app.viewer.tabs[0].settings.map_places.names);
-    assert!(app.viewer.tabs[0].settings.map_places.borders);
-    click_settings(&mut app, &ctx, "Administrative borders");
+    assert!(app.viewer.tabs[0].settings.map_places.names);
     assert!(!app.viewer.tabs[0].settings.map_places.borders);
+    click_settings(&mut app, &ctx, "Administrative borders");
+    assert!(app.viewer.tabs[0].settings.map_places.borders);
     let mut other = TabConfig::new("Mars".into());
     other.planets[0].celestial_body = CelestialBody::Mars;
     app.viewer.tabs.push(other);
     app.viewer.active_tab_idx = 1;
     click_settings(&mut app, &ctx, "Park boundaries");
-    assert!(app.viewer.tabs[1].settings.map_places.parks);
+    assert!(!app.viewer.tabs[1].settings.map_places.any());
     app.viewer.tabs[1].planets[0].celestial_body = CelestialBody::Earth;
     click_settings(&mut app, &ctx, "Park boundaries");
-    assert!(!app.viewer.tabs[1].settings.map_places.parks);
-    assert!(app.viewer.tabs[0].settings.map_places.parks);
+    assert!(app.viewer.tabs[1].settings.map_places.parks);
+    assert!(!app.viewer.tabs[0].settings.map_places.parks);
 }
 
 #[test]

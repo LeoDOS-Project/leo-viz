@@ -285,6 +285,7 @@ pub(crate) struct ViewerState {
         HashMap<(CelestialBody, Skin, TextureResolution), Arc<EarthTexture>>,
     pub(crate) ring_textures: HashMap<CelestialBody, Arc<RingTexture>>,
     pub(crate) cloud_textures: HashMap<TextureResolution, Arc<EarthTexture>>,
+    pub(crate) weather: crate::weather::Weather,
     pub(crate) planet_image_handles:
         HashMap<(CelestialBody, Skin, TextureResolution), egui::TextureHandle>,
     pub(crate) texture_resolution: TextureResolution,
@@ -4257,7 +4258,24 @@ impl ViewerState {
         let show_terminator = settings.show_terminator;
         let show_eclipse = settings.show_eclipse;
         let show_sun = settings.show_sun;
-        let show_clouds = settings.show_clouds;
+        let on_earth = render_planet && celestial_body == CelestialBody::Earth;
+        let weather_time = crate::weather::clock_seconds(self.start_timestamp, time);
+        let wind_time = (on_earth && settings.show_wind).then_some(crate::weather::wind::Clock {
+            seconds: weather_time,
+            playing: settings.animate,
+        });
+        let show_simulated_clouds = on_earth
+            && settings.show_simulated_clouds
+            && tab_idx == self.active_tab_idx;
+        let show_clouds = settings.show_clouds && !show_simulated_clouds;
+        let measure_clouds = show_simulated_clouds
+            && pushbroom_settings.enabled
+            && self.tabs[tab_idx].planets.iter().position(|planet| {
+                planet.celestial_body == CelestialBody::Earth
+            }) == Some(planet_idx);
+        let cloud_amount = settings.cloud_amount;
+        let cloud_density = settings.cloud_density;
+        let cloud_size = settings.cloud_size;
         let show_stars = settings.show_stars;
         let show_devices = settings.show_devices;
         let show_borders = settings.show_borders;
@@ -4296,22 +4314,45 @@ impl ViewerState {
             self.view_width = view_width;
             self.view_height = view_height;
 
+            if render_planet && celestial_body == CelestialBody::Earth {
+                let planet = &mut self.tabs[tab_idx].planets[planet_idx];
+                if pushbroom_settings.visible() && (!is_2d_projection || measure_clouds) {
+                    planet.pushbroom_history.update(
+                        time,
+                        &body_y_rotation,
+                        planet_radius,
+                        &constellations_data,
+                        pushbroom_settings,
+                    );
+                } else {
+                    planet.pushbroom_history.clear();
+                }
+                if measure_clouds {
+                    if let Some((name, strip)) = planet.pushbroom_history.selected_image_strip(
+                        &constellations_data,
+                        &planet.satellite_cameras,
+                        pushbroom_settings,
+                        planet_radius,
+                    ) {
+                        self.weather.measure_footprint(
+                            tab_idx,
+                            name,
+                            &strip,
+                            pushbroom_settings.swath_km,
+                            &crate::weather::generated::Scenario::new(weather_time, cloud_amount, cloud_size),
+                            cloud_density,
+                        );
+                    } else {
+                        self.weather.footprint = None;
+                    }
+                }
+            }
+
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 if render_planet && !is_2d_projection {
                     ui.vertical(|ui| {
                         let planet = &mut self.tabs[tab_idx].planets[planet_idx];
-                        if celestial_body == CelestialBody::Earth && pushbroom_settings.visible() {
-                            planet.pushbroom_history.update(
-                                time,
-                                &body_y_rotation,
-                                planet_radius,
-                                &constellations_data,
-                                pushbroom_settings,
-                            );
-                        } else {
-                            planet.pushbroom_history.clear();
-                        }
                         // Accumulate ground-track samples for any camera-tracked satellite.
                         // We record (geographic_lat, geographic_lon, sim_time) points as the
                         // sub-satellite point moves over the Earth-fixed frame. Points
@@ -4406,6 +4447,7 @@ impl ViewerState {
                             show_sun,
                             earth_fixed_camera,
                             show_clouds,
+                            show_simulated_clouds,
                             show_day_night,
                             show_city_lights,
                             show_stars,
@@ -4657,6 +4699,7 @@ impl ViewerState {
                                 detail_bounds,
                                 map_places,
                                 map_requests,
+                                wind_time,
                                 geo_borders: {
                                     #[cfg(not(target_arch = "wasm32"))]
                                     {
@@ -4853,6 +4896,7 @@ impl ViewerState {
                             gpu_available,
                             planet_projection,
                             detail_bounds,
+                            show_simulated_clouds,
                             &if celestial_body == CelestialBody::Earth {
                                 self.aoi_generator.overlays()
                             } else {
@@ -4865,6 +4909,7 @@ impl ViewerState {
                             planet.location_search.highlight(),
                             map_places,
                             map_requests,
+                            wind_time,
                         );
                         if !job_pick.is_empty() {
                             self.aoi_generator.jobs.pick(job_pick);

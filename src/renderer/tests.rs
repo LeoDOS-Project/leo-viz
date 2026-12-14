@@ -37,6 +37,7 @@ fn map_callback(
         projection,
         bounds,
         detail,
+        false,
     )
 }
 
@@ -44,6 +45,115 @@ fn pixel(frame: &[u8], x: u32, y: u32) -> [u8; 4] {
     frame[((y * SIZE + x) * 4) as usize..((y * SIZE + x) * 4 + 4) as usize]
         .try_into()
         .unwrap()
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter"]
+fn gpu_generated_clouds_match_the_footprint_field_after_a_week() {
+    use crate::weather::generated::Scenario;
+    let mut harness = Harness::new();
+    let projection = crate::projection::ProjectionKind::Equirectangular;
+    let [west, east, south, north] = [-90.0, 30.0, 0.0, 65.0];
+    let mut map = map_callback(projection, [west, east, south, north], None);
+    map.show_simulated_clouds = true;
+    let amount = 0.5;
+    let density = 1.25;
+    let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
+    gpu.map_texture_view = Some(upload_rgb_texture(
+        &harness.device, &harness.queue, 1, 1, &[0, 0, 0],
+    ));
+    gpu.cloud_density = density;
+    let start = 1_797_206_400.0;
+    let [initial, later] = [start, start + 7.0 * 24.0 * 3600.0].map(|seconds| {
+        let size = if seconds == start { 1.0 } else { 1.25 };
+        let scenario = Scenario::new(seconds, amount, size);
+        let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
+        gpu.generated_clouds = Some(Scenario::new(seconds, amount, size));
+        let rendered = harness.render(std::slice::from_ref(&map), &[0]);
+        for x in [130, 300, 460, 730, 850] {
+            for y in [180, 310, 390, 580, 840] {
+                let lon = west + (east - west) * (f64::from(x) + 0.5) / f64::from(SIZE);
+                let lat = north - (north - south) * (f64::from(y) + 0.5) / f64::from(SIZE);
+                let depth = scenario.optical_depth(lon, lat) * density;
+                let coverage = scenario.coverage_at(lon, lat);
+                let t = ((coverage - 0.33) / 0.67).clamp(0.0, 1.0);
+                let cloud_red = 0.39 + 0.51 * t * t * (3.0 - 2.0 * t);
+                let expected = 255.0 * cloud_red * -(-depth).exp_m1();
+                let red = f32::from(pixel(&rendered, x, y)[0]);
+                assert!((expected - red).abs() < 5.0, "{lon}, {lat}: {expected} vs {red}");
+            }
+        }
+        rendered
+    });
+    let changes = initial.chunks_exact(4).zip(later.chunks_exact(4))
+        .filter(|(a, b)| a[0].abs_diff(b[0]) > 12)
+        .count();
+    assert!(changes > (SIZE * SIZE / 10) as usize);
+
+    let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
+    gpu.generated_clouds = Some(Scenario::new(start, 1.0, 1.0));
+    let maximum_count = harness.render(std::slice::from_ref(&map), &[0]);
+    let newly_cloudy = initial.chunks_exact(4).zip(maximum_count.chunks_exact(4))
+        .filter(|(a, b)| a[0] < 5 && b[0] > 15)
+        .count();
+    assert!(newly_cloudy > (SIZE * SIZE / 30) as usize);
+    assert!(maximum_count.chunks_exact(4).any(|pixel| pixel[0] < 5));
+
+    let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
+    gpu.generated_clouds = Some(Scenario::new(start + 7.0 * 24.0 * 3600.0, amount, 1.25));
+    gpu.cloud_density = 0.25;
+    let thinner = harness.render(&[map], &[0]);
+    assert!(later.chunks_exact(4).zip(thinner.chunks_exact(4))
+        .any(|(dense, thin)| dense[0].saturating_sub(thin[0]) > 50));
+
+    let mut globe = callback("generated-clouds", &Matrix3::identity(), &bounds(3, 0, 0, 8, 8));
+    globe.has_detail = false;
+    globe.uniforms.flags_c[3] = 1.0;
+    let rendered = harness.render(std::slice::from_ref(&globe), &[0]);
+    globe.uniforms.flags_c[3] = 0.0;
+    let clear = harness.render(&[globe], &[0]);
+    assert!(rendered.chunks_exact(4).zip(clear.chunks_exact(4))
+        .any(|(cloud, clear)| cloud[0].abs_diff(clear[0]) > 20));
+
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter"]
+fn gpu_clouds_resolve_smaller_formations_at_close_zoom() {
+    use crate::weather::generated::Scenario;
+
+    let mut harness = Harness::new();
+    let [west, east, south, north] = [31.91, 32.09, 33.91, 34.09];
+    let mut map = map_callback(
+        crate::projection::ProjectionKind::Equirectangular,
+        [west, east, south, north],
+        None,
+    );
+    map.show_simulated_clouds = true;
+    let time = 1_797_206_400.0;
+    let scenario = Scenario::new(time, 0.5, 1.0);
+    let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
+    gpu.map_texture_view = Some(upload_rgb_texture(
+        &harness.device, &harness.queue, 1, 1, &[0, 0, 0],
+    ));
+    gpu.generated_clouds = Some(Scenario::new(time, 0.5, 1.0));
+    let frame = harness.render(&[map], &[0]);
+    let mut min_delta = 0.0_f32;
+    let mut max_delta = 0.0_f32;
+    for y in (16..SIZE).step_by(23) {
+        for x in (16..SIZE).step_by(23) {
+            let lon = west + (east - west) * (f64::from(x) + 0.5) / f64::from(SIZE);
+            let lat = north - (north - south) * (f64::from(y) + 0.5) / f64::from(SIZE);
+            let coverage = scenario.coverage_at(lon, lat);
+            let t = ((coverage - 0.33) / 0.67).clamp(0.0, 1.0);
+            let cloud_red = 0.39 + 0.51 * t * t * (3.0 - 2.0 * t);
+            let baseline = 255.0 * cloud_red * -(-scenario.optical_depth(lon, lat)).exp_m1();
+            let delta = f32::from(pixel(&frame, x, y)[0]) - baseline;
+            min_delta = min_delta.min(delta);
+            max_delta = max_delta.max(delta);
+        }
+    }
+    assert!(min_delta < -5.0 && max_delta > 5.0, "{min_delta} to {max_delta}");
 }
 
 #[test]
@@ -568,6 +678,7 @@ fn callback(id: &str, rotation: &Matrix3<f64>, bounds: &DetailBounds) -> PlanetP
             flags_a: [0.0; 4],
             flags_b: [1.0, 0.0, 0.0, 0.0],
             flags_c: [0.0; 4],
+            generated_clouds: Default::default(),
         },
         key(),
         false,

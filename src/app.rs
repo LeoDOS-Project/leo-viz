@@ -39,6 +39,160 @@ use std::f64::consts::PI;
 use std::sync::mpsc;
 use std::sync::Arc;
 
+fn earth_imagery_view(
+    v: &ViewerState,
+    ctx: &egui::Context,
+    tab_idx: usize,
+) -> Option<([f64; 4], f64)> {
+    let t = v.tabs.get(tab_idx)?;
+    let (tile_rotation, tile_time, tile_zoom, tile_earth_fixed, map_view) = {
+        let earth = t
+            .planets
+            .iter()
+            .find(|p| {
+                p.celestial_body == CelestialBody::Earth && p.location_search.camera.is_some()
+            })
+            .or_else(|| {
+                t.planets
+                    .iter()
+                    .find(|p| p.celestial_body == CelestialBody::Earth)
+            });
+        let camera = earth.and_then(|p| p.location_search.camera);
+        let map_view = earth.and_then(|p| {
+            let projection = p
+                .projection_override
+                .unwrap_or(t.settings.planet_projection);
+            if projection == crate::projection::ProjectionKind::Orthographic {
+                return None;
+            }
+            Some(
+                p.map_tile_view
+                    .as_ref()
+                    .filter(|view| view.projection == projection)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let proj = projection.instance();
+                        let (xmin, xmax) = proj.x_range();
+                        let (ymin, ymax) = proj.y_range();
+                        crate::tile::MapTileView::new(
+                            projection,
+                            [xmin, xmax, ymin, ymax],
+                            [v.view_width, v.view_height].map(|size| {
+                                (size * ctx.pixels_per_point()).max(1.0) as u32
+                            }),
+                        )
+                    }),
+            )
+        });
+        (
+            camera.map_or(t.settings.rotation, |c| c.rotation),
+            t.settings.time,
+            camera.map_or(t.settings.zoom, |c| c.zoom),
+            camera.is_some() || t.settings.earth_fixed_camera,
+            map_view,
+        )
+    };
+    let surface_rotation = if tile_earth_fixed {
+        tile_rotation
+    } else {
+        let body_rot = body_rotation_angle(CelestialBody::Earth, tile_time, v.current_gmst);
+        let (cb, sb) = (body_rot.cos(), body_rot.sin());
+        let body_mat = Matrix3::new(cb, 0.0, sb, 0.0, 1.0, 0.0, -sb, 0.0, cb);
+        tile_rotation * body_mat
+    };
+    let view_scale = tile_zoom / 1.15;
+    let aspect = (v.view_width / v.view_height.max(1.0)) as f64;
+    let inv_rot = surface_rotation.transpose();
+    let b = 1.0 - CelestialBody::Earth.flattening();
+    let b2 = b * b;
+    let screen_to_lonlat = |sx: f64, sy: f64| -> Option<(f64, f64)> {
+        let cx = sx * aspect / view_scale;
+        let cy = sy / view_scale;
+        let o = inv_rot * nalgebra::Vector3::new(cx, cy, 0.0);
+        let d = inv_rot * nalgebra::Vector3::new(0.0, 0.0, -1.0);
+        let a_coef = d.x * d.x + d.y * d.y / b2 + d.z * d.z;
+        let b_coef = 2.0 * (o.x * d.x + o.y * d.y / b2 + o.z * d.z);
+        let c_coef = o.x * o.x + o.y * o.y / b2 + o.z * o.z - 1.0;
+        let disc = b_coef * b_coef - 4.0 * a_coef * c_coef;
+        if disc < 0.0 {
+            return None;
+        }
+        let t = (-b_coef - disc.sqrt()) / (2.0 * a_coef);
+        let wp = o + t * d;
+        let lat = (wp.y / b).clamp(-1.0, 1.0).asin();
+        let lon = (-wp.z).atan2(wp.x);
+        Some((lon.to_degrees(), lat.to_degrees()))
+    };
+    let mut samples: Vec<(f64, f64)> = vec![
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+        (-1.0, 0.0),
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (-1.0, 1.0),
+        (0.0, 1.0),
+        (1.0, 1.0),
+        (-0.7, -0.7),
+        (0.7, -0.7),
+        (-0.7, 0.7),
+        (0.7, 0.7),
+    ];
+    let globe_rx = view_scale / aspect;
+    let globe_ry = view_scale;
+    if globe_rx < 1.0 || globe_ry < 1.0 {
+        for i in 0..24 {
+            let a = i as f64 * PI * 2.0 / 24.0;
+            let sx = a.cos() * globe_rx.min(1.0) * 0.95;
+            let sy = a.sin() * globe_ry.min(1.0) * 0.95;
+            samples.push((sx, sy));
+        }
+    }
+    let sample_pts: Vec<(f64, f64)> = samples
+        .iter()
+        .filter_map(|&(sx, sy)| screen_to_lonlat(sx, sy))
+        .collect();
+    let (sample_pts, tile_zoom) = map_view
+        .map(|view| (view.samples, view.camera_zoom))
+        .unwrap_or((sample_pts, tile_zoom));
+    if sample_pts.is_empty() {
+        return None;
+    }
+    let (sin_sum, cos_sum) =
+        sample_pts.iter().fold((0.0, 0.0), |(s, c), &(lon, _)| {
+            let r = lon.to_radians();
+            (s + r.sin(), c + r.cos())
+        });
+    let center_lon_avg = sin_sum.atan2(cos_sum).to_degrees();
+    let mut min_lon = f64::MAX;
+    let mut max_lon = f64::MIN;
+    let mut min_lat = f64::MAX;
+    let mut max_lat = f64::MIN;
+    for &(lon, lat) in &sample_pts {
+        let mut dlon = lon - center_lon_avg;
+        if dlon > 180.0 {
+            dlon -= 360.0;
+        }
+        if dlon < -180.0 {
+            dlon += 360.0;
+        }
+        let adjusted_lon = center_lon_avg + dlon;
+        if adjusted_lon < min_lon {
+            min_lon = adjusted_lon;
+        }
+        if adjusted_lon > max_lon {
+            max_lon = adjusted_lon;
+        }
+        if lat < min_lat {
+            min_lat = lat;
+        }
+        if lat > max_lat {
+            max_lat = lat;
+        }
+    }
+    Some(([min_lon, max_lon, min_lat, max_lat], tile_zoom))
+}
+
 fn compute_sat_heading(x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64) -> f64 {
     let r = (x * x + y * y + z * z).sqrt();
     if r < 1e-9 {
@@ -302,6 +456,7 @@ impl App {
                 },
                 ring_textures: HashMap::new(),
                 cloud_textures: HashMap::new(),
+                weather: Default::default(),
                 planet_image_handles: HashMap::new(),
                 texture_resolution: default_texture_resolution,
                 last_rotation: None,
@@ -1069,155 +1224,9 @@ impl eframe::App for App {
                 .unwrap_or(false);
 
             if has_earth {
-                let (tile_rotation, tile_time, tile_zoom, tile_earth_fixed, map_view) = v
-                    .tabs
-                    .get(active_tab_idx)
-                    .map(|t| {
-                        let earth = t
-                            .planets
-                            .iter()
-                            .find(|p| {
-                                p.celestial_body == CelestialBody::Earth
-                                    && p.location_search.camera.is_some()
-                            })
-                            .or_else(|| {
-                                t.planets
-                                    .iter()
-                                    .find(|p| p.celestial_body == CelestialBody::Earth)
-                            });
-                        let camera = earth.and_then(|p| p.location_search.camera);
-                        let map_view = earth.and_then(|p| {
-                            let projection = p
-                                .projection_override
-                                .unwrap_or(t.settings.planet_projection);
-                            if projection == crate::projection::ProjectionKind::Orthographic {
-                                return None;
-                            }
-                            Some(
-                                p.map_tile_view
-                                    .as_ref()
-                                    .filter(|view| view.projection == projection)
-                                    .cloned()
-                                    .unwrap_or_else(|| {
-                                        let proj = projection.instance();
-                                        let (xmin, xmax) = proj.x_range();
-                                        let (ymin, ymax) = proj.y_range();
-                                        crate::tile::MapTileView::new(
-                                            projection,
-                                            [xmin, xmax, ymin, ymax],
-                                            [v.view_width, v.view_height].map(|size| {
-                                                (size * ctx.pixels_per_point()).max(1.0) as u32
-                                            }),
-                                        )
-                                    }),
-                            )
-                        });
-                        (
-                            camera.map_or(t.settings.rotation, |c| c.rotation),
-                            t.settings.time,
-                            camera.map_or(t.settings.zoom, |c| c.zoom),
-                            camera.is_some() || t.settings.earth_fixed_camera,
-                            map_view,
-                        )
-                    })
-                    .unwrap_or((Matrix3::identity(), 0.0, 1.0, false, None));
-                let surface_rotation = if tile_earth_fixed {
-                    tile_rotation
-                } else {
-                    let body_rot =
-                        body_rotation_angle(CelestialBody::Earth, tile_time, v.current_gmst);
-                    let (cb, sb) = (body_rot.cos(), body_rot.sin());
-                    let body_mat = Matrix3::new(cb, 0.0, sb, 0.0, 1.0, 0.0, -sb, 0.0, cb);
-                    tile_rotation * body_mat
-                };
-                let view_scale = tile_zoom / 1.15;
-                let aspect = (v.view_width / v.view_height.max(1.0)) as f64;
-                let inv_rot = surface_rotation.transpose();
-                let b = 1.0 - CelestialBody::Earth.flattening();
-                let b2 = b * b;
-                let screen_to_lonlat = |sx: f64, sy: f64| -> Option<(f64, f64)> {
-                    let cx = sx * aspect / view_scale;
-                    let cy = sy / view_scale;
-                    let o = inv_rot * nalgebra::Vector3::new(cx, cy, 0.0);
-                    let d = inv_rot * nalgebra::Vector3::new(0.0, 0.0, -1.0);
-                    let a_coef = d.x * d.x + d.y * d.y / b2 + d.z * d.z;
-                    let b_coef = 2.0 * (o.x * d.x + o.y * d.y / b2 + o.z * d.z);
-                    let c_coef = o.x * o.x + o.y * o.y / b2 + o.z * o.z - 1.0;
-                    let disc = b_coef * b_coef - 4.0 * a_coef * c_coef;
-                    if disc < 0.0 {
-                        return None;
-                    }
-                    let t = (-b_coef - disc.sqrt()) / (2.0 * a_coef);
-                    let wp = o + t * d;
-                    let lat = (wp.y / b).clamp(-1.0, 1.0).asin();
-                    let lon = (-wp.z).atan2(wp.x);
-                    Some((lon.to_degrees(), lat.to_degrees()))
-                };
-                let mut samples: Vec<(f64, f64)> = vec![
-                    (-1.0, -1.0),
-                    (0.0, -1.0),
-                    (1.0, -1.0),
-                    (-1.0, 0.0),
-                    (0.0, 0.0),
-                    (1.0, 0.0),
-                    (-1.0, 1.0),
-                    (0.0, 1.0),
-                    (1.0, 1.0),
-                    (-0.7, -0.7),
-                    (0.7, -0.7),
-                    (-0.7, 0.7),
-                    (0.7, 0.7),
-                ];
-                let globe_rx = view_scale / aspect;
-                let globe_ry = view_scale;
-                if globe_rx < 1.0 || globe_ry < 1.0 {
-                    for i in 0..24 {
-                        let a = i as f64 * PI * 2.0 / 24.0;
-                        let sx = a.cos() * globe_rx.min(1.0) * 0.95;
-                        let sy = a.sin() * globe_ry.min(1.0) * 0.95;
-                        samples.push((sx, sy));
-                    }
-                }
-                let sample_pts: Vec<(f64, f64)> = samples
-                    .iter()
-                    .filter_map(|&(sx, sy)| screen_to_lonlat(sx, sy))
-                    .collect();
-                let (sample_pts, tile_zoom) = map_view
-                    .map(|view| (view.samples, view.camera_zoom))
-                    .unwrap_or((sample_pts, tile_zoom));
-                if !sample_pts.is_empty() {
-                    let (sin_sum, cos_sum) =
-                        sample_pts.iter().fold((0.0, 0.0), |(s, c), &(lon, _)| {
-                            let r = lon.to_radians();
-                            (s + r.sin(), c + r.cos())
-                        });
-                    let center_lon_avg = sin_sum.atan2(cos_sum).to_degrees();
-                    let mut min_lon = f64::MAX;
-                    let mut max_lon = f64::MIN;
-                    let mut min_lat = f64::MAX;
-                    let mut max_lat = f64::MIN;
-                    for &(lon, lat) in &sample_pts {
-                        let mut dlon = lon - center_lon_avg;
-                        if dlon > 180.0 {
-                            dlon -= 360.0;
-                        }
-                        if dlon < -180.0 {
-                            dlon += 360.0;
-                        }
-                        let adjusted_lon = center_lon_avg + dlon;
-                        if adjusted_lon < min_lon {
-                            min_lon = adjusted_lon;
-                        }
-                        if adjusted_lon > max_lon {
-                            max_lon = adjusted_lon;
-                        }
-                        if lat < min_lat {
-                            min_lat = lat;
-                        }
-                        if lat > max_lat {
-                            max_lat = lat;
-                        }
-                    }
+                if let Some(([mut min_lon, mut max_lon, mut min_lat, mut max_lat], tile_zoom)) =
+                    earth_imagery_view(v, ctx, active_tab_idx)
+                {
                     let margin = 1.5;
                     let lon_center = (min_lon + max_lon) / 2.0;
                     let lat_center = (min_lat + max_lat) / 2.0;
@@ -1520,9 +1529,10 @@ impl eframe::App for App {
                 let log_max = max_zoom.ln();
                 tab.settings.zoom = (log_max + (log_min - log_max) * t_smooth).exp();
             }
+            let advance = dt * tab.settings.speed;
             let sim_seconds = if tab.settings.animate {
-                tab.settings.time += dt * tab.settings.speed;
-                dt * tab.settings.speed
+                tab.settings.time += advance;
+                advance
             } else {
                 0.0
             };
@@ -3029,6 +3039,31 @@ impl eframe::App for App {
                 .open_for(request.planet, request.cycle_s);
         }
         mark_frame!("side-panel");
+
+        let viewer = &mut self.viewer;
+        let tab = &viewer.tabs[viewer.active_tab_idx];
+        let show_clouds = tab.settings.show_simulated_clouds
+            && tab.settings.view_mode == crate::config::ViewMode::Planet
+            && tab.planets.iter().any(|planet| planet.celestial_body == CelestialBody::Earth);
+        if !show_clouds
+            || !tab.settings.pushbroom.enabled
+            || viewer.weather.footprint.as_ref().is_some_and(|report| report.tab != viewer.active_tab_idx)
+        {
+            viewer.weather.footprint = None;
+        }
+        if let Some(rs) = &viewer.render_state {
+            if let Some(gpu) = rs.renderer.write().callback_resources.get_mut::<GpuResources>() {
+                gpu.generated_clouds = show_clouds.then(|| {
+                    let time = crate::weather::clock_seconds(viewer.start_timestamp, tab.settings.time);
+                    crate::weather::generated::Scenario::new(
+                        time,
+                        tab.settings.cloud_amount,
+                        tab.settings.cloud_size,
+                    )
+                });
+                gpu.cloud_density = tab.settings.cloud_density;
+            }
+        }
 
         let mut dock_style = egui_dock::Style::from_egui(ctx.global_style().as_ref());
         dock_style.main_surface_border_stroke = egui::Stroke::NONE;

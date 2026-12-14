@@ -12,6 +12,7 @@ mod celestial;
 mod cfs;
 mod config;
 mod conjunction;
+mod weather;
 mod demo;
 mod drawing;
 mod earth_observation;

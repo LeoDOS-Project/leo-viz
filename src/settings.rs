@@ -8,6 +8,54 @@ use chrono::{Duration, Local, Utc};
 use eframe::egui;
 use nalgebra::Matrix3;
 
+fn cloud_controls(
+    ui: &mut egui::Ui,
+    settings: &mut crate::config::TabSettings,
+    weather: &mut crate::weather::Weather,
+    tab: usize,
+    start: chrono::DateTime<Utc>,
+) {
+    use crate::weather::generated::{formation_count, CLOUD_SIZE_RANGE, SYSTEM_COUNT};
+
+    let time = crate::weather::clock_seconds(start, settings.time);
+    let coverage = 100.0 * weather.coverage(time, settings.cloud_amount, settings.cloud_size);
+    ui.label(format!("Coverage {coverage:.0}%"))
+        .on_hover_text("Estimated share of Earth's surface under cloud.");
+    let mut count = formation_count(settings.cloud_amount);
+    if ui.add(egui::Slider::new(&mut count, 0..=SYSTEM_COUNT).text("Cloud amount"))
+        .on_hover_text("Set the number of cloud formations.")
+        .changed()
+    {
+        settings.cloud_amount = count as f32 / SYSTEM_COUNT as f32;
+    }
+    ui.add(egui::Slider::new(&mut settings.cloud_density, 0.25..=2.5)
+        .text("Cloud density").fixed_decimals(2))
+        .on_hover_text("Scale the clouds' optical depth. Denser clouds block more light.");
+    ui.add(egui::Slider::new(&mut settings.cloud_size, CLOUD_SIZE_RANGE)
+        .text("Cloud size").fixed_decimals(2).suffix("×"))
+        .on_hover_text("Scale the width and length of each formation.");
+    if let Some(report) = weather.footprint.as_ref()
+        .filter(|report| settings.pushbroom.enabled && report.tab == tab)
+    {
+        ui.small(&report.name);
+        let blocked = 100.0 * report.blocked;
+        ui.label(format!("Light blocked {blocked:.0}%"))
+            .on_hover_text("Estimated attenuation by clouds across the recent imaging strip.");
+    }
+}
+
+fn wind_controls(ui: &mut egui::Ui, settings: &mut crate::config::TabSettings, has_earth: bool) {
+    ui.label(egui::RichText::new("Wind").strong());
+    ui.indent("weather_wind", |ui| {
+        ui.add_enabled(
+            has_earth,
+            egui::Checkbox::new(&mut settings.show_wind, "Simulated wind"),
+        )
+        .on_hover_text("Animate streaks to show the direction of the wind.")
+        .on_disabled_hover_text("Available for Earth only");
+    });
+}
+
 pub(crate) fn set_sidebar_toggle_rect(ctx: &egui::Context, rect: Option<egui::Rect>) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::new("sidebar-toggle-rect"), rect));
 }
@@ -367,6 +415,10 @@ impl ViewerState {
         }
         if tab.settings.view_mode == crate::config::ViewMode::Planet {
             let can_observe = crate::earth_observation::Panel::available_for(tab);
+            let has_earth = tab
+                .planets
+                .iter()
+                .any(|planet| planet.celestial_body == CelestialBody::Earth);
             if !can_observe {
                 self.earth_observation.open = false;
             }
@@ -375,10 +427,8 @@ impl ViewerState {
                 ui.indent("planet_rendering", |ui| {
                     projection_ui(ui, &mut tab.settings.planet_projection);
                     texture_resolution_ui(ui, &mut self.texture_resolution);
-                    let has_earth = tab
-                        .planets
-                        .iter()
-                        .any(|planet| planet.celestial_body == CelestialBody::Earth);
+                    ui.checkbox(&mut tab.settings.show_clouds, "Static clouds")
+                        .on_hover_text("Show the built-in static cloud texture.");
                     ui.add_enabled(
                         has_earth,
                         egui::Checkbox::new(&mut self.tile_overlay.enabled, "ESRI Tiles"),
@@ -393,6 +443,22 @@ impl ViewerState {
                         ui.checkbox(&mut tab.settings.map_places.parks, "Park boundaries");
                         crate::map_places::source_settings(ui);
                     });
+                });
+                ui.label(egui::RichText::new("Weather").strong());
+                ui.indent("planet_weather", |ui| {
+                    ui.label(egui::RichText::new("Clouds").strong());
+                    ui.indent("weather_clouds", |ui| {
+                        ui.add_enabled(
+                            has_earth,
+                            egui::Checkbox::new(&mut tab.settings.show_simulated_clouds, "Cloud cover"),
+                        )
+                        .on_hover_text("Show cloud cover for the simulation time.")
+                        .on_disabled_hover_text("Available for Earth only");
+                        if has_earth && tab.settings.show_simulated_clouds {
+                            cloud_controls(ui, &mut tab.settings, &mut self.weather, active, self.start_timestamp);
+                        }
+                    });
+                    wind_controls(ui, &mut tab.settings, has_earth);
                 });
                 ui.label(egui::RichText::new("Application").strong());
                 ui.indent("planet_application", |ui| {
@@ -775,8 +841,6 @@ impl ViewerState {
 
             ui.label(egui::RichText::new("Aesthetics").strong());
             ui.indent("aesthetics_opts", |ui| {
-                ui.add_enabled(on, egui::Checkbox::new(&mut s.show_clouds, "Show clouds"))
-                    .on_hover_text("Overlay cloud layer on the planet");
                 ui.add_enabled(on && s.show_day_night, egui::Checkbox::new(&mut s.show_city_lights, "Show city lights"))
                     .on_hover_text("Show city lights on the nightside")
                     .on_disabled_hover_text("Requires Show day/night");
