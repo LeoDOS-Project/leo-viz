@@ -1,11 +1,12 @@
 // Interpolate adjacent half-hour states along the local velocity. This is the
 // GPU equivalent of Scenario::air. X wraps, Y clamps at the polar row.
-struct Parameters { grid: vec4f };
+struct Low { axis_scale: vec4f, spin: vec4f };
+struct Parameters { grid: vec4f, lows: array<Low,36> };
 @group(0) @binding(0) var<uniform> params: Parameters;
 @group(0) @binding(1) var<storage, read> frames: array<vec4f>;
-@group(0) @binding(2) var field: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var field: texture_storage_2d_array<rgba16float, write>;
 
-fn sample_frame(p: vec2f, frame: i32) -> vec4f {
+fn sample_frame(p: vec2f, frame: i32, layer: i32) -> vec4f {
     let w = i32(params.grid.x);
     let h = w/2;
     let q = vec2f(p.x, clamp(p.y, 0.0, f32(h-1)));
@@ -15,7 +16,27 @@ fn sample_frame(p: vec2f, frame: i32) -> vec4f {
     let b = (a+1) % w;
     let j = (xy.y + frame*h)*w;
     let k = (min(xy.y+1, h-1) + frame*h)*w;
-    return mix(mix(frames[j+a], frames[j+b], f.x), mix(frames[k+a], frames[k+b], f.x), f.y);
+    return mix(mix(frames[2*(j+a)+layer], frames[2*(j+b)+layer], f.x), mix(frames[2*(k+a)+layer], frames[2*(k+b)+layer], f.x), f.y);
+}
+
+// Differential rotation of broad formations, mirrored in Scenario::circulation.
+fn circulation(uv: vec2f) -> vec4f {
+    let lon = (uv.x-0.5)*6.283185307;
+    let lat = (0.5-uv.y)*3.141592654;
+    let p = vec3f(cos(lat)*cos(lon),sin(lat),cos(lat)*sin(lon));
+    var displacement = vec3f(0.0);
+    var influence = 0.0;
+    for (var i = 0; i < i32(params.grid.w); i++) {
+        let low = params.lows[i];
+        let axis = low.axis_scale.xyz;
+        let cos_distance = dot(axis,p);
+        let d2 = max(0.0,1.0-cos_distance)*low.axis_scale.w;
+        if d2 > 9.0 { continue; }
+        let angle = low.spin.x*max(exp(-0.53*d2)-0.0085,0.0);
+        displacement += (axis*cos_distance-p)*(1.0-cos(angle))+cross(axis,p)*sin(angle);
+        influence = max(influence,min(abs(angle)*0.72,1.0));
+    }
+    return vec4f(displacement,influence);
 }
 
 @compute @workgroup_size(8,8)
@@ -23,9 +44,12 @@ fn interpolate(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy)+0.5)/vec2f(textureDimensions(field));
     let p = uv * vec2f(params.grid.x, params.grid.x*0.5)-0.5;
     let t = params.grid.y;
-    let wind = mix(sample_frame(p,0).xy, sample_frame(p,1).xy,t);
+    let wind = mix(sample_frame(p,0,0).xy, sample_frame(p,1,0).xy,t);
     let dx = max(0.35, sin(uv.y * 3.14159265));
     let d = vec2f(wind.x/dx,-wind.y)*params.grid.z;
-    let moisture = mix(sample_frame(p-t*d,0).zw, sample_frame(p+(1.0-t)*d,1).zw,t);
-    textureStore(field, vec2i(id.xy), vec4f(wind,moisture));
+    let moisture = mix(sample_frame(p-t*d,0,0).zw, sample_frame(p+(1.0-t)*d,1,0).zw,t);
+    let layers = mix(sample_frame(p-t*d,0,1), sample_frame(p+(1.0-t)*d,1,1),t);
+    textureStore(field, vec2i(id.xy), 0, vec4f(wind,moisture));
+    textureStore(field, vec2i(id.xy), 1, layers);
+    textureStore(field, vec2i(id.xy), 2, circulation(uv));
 }

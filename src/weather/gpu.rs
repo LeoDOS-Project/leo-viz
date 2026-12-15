@@ -1,11 +1,15 @@
 //! Refine the moving atmospheric columns on the GPU. The two CPU snapshots
 //! are uploaded only when the Clock enters a new solver interval.
 use super::{
-    atmosphere::{Field, CELLS, HEIGHT, RADIUS, STEP, WIDTH},
+    atmosphere::{Column, Field, CELLS, HEIGHT, LOWS_PER_HEMISPHERE, RADIUS, STEP, WIDTH},
     generated::Scenario,
 };
 use egui_wgpu::wgpu;
 use std::sync::Arc;
+
+// One grid vector, then two vectors per pressure centre. Matches Parameters
+// in atmosphere.wgsl. Circulation is computed once per grid point.
+type Parameters = [[f32; 4]; 1 + 4 * LOWS_PER_HEMISPHERE];
 
 pub(crate) struct AtmosphereGpu {
     frames: wgpu::Buffer,
@@ -25,10 +29,14 @@ impl AtmosphereGpu {
                 mapped_at_creation: false,
             })
         };
-        let params = buffer("weather time", 16, wgpu::BufferUsages::UNIFORM);
+        let params = buffer(
+            "weather time and circulation",
+            size_of::<Parameters>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
         let frames = buffer(
             "weather columns",
-            (CELLS * 2 * 16) as u64,
+            (CELLS * 2 * size_of::<Column>()) as u64,
             wgpu::BufferUsages::STORAGE,
         );
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -36,7 +44,7 @@ impl AtmosphereGpu {
             size: wgpu::Extent3d {
                 width: WIDTH as u32 * 4,
                 height: HEIGHT as u32 * 4,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: 3,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -100,7 +108,7 @@ impl AtmosphereGpu {
             for (i, f) in scenario.fields.iter().enumerate() {
                 queue.write_buffer(
                     &self.frames,
-                    (i * CELLS * 16) as u64,
+                    (i * CELLS * size_of::<Column>()) as u64,
                     bytemuck::cast_slice(f.as_slice()),
                 );
             }
@@ -108,11 +116,18 @@ impl AtmosphereGpu {
             return;
         }
         let dt = STEP as f32 * HEIGHT as f32 / std::f32::consts::PI / RADIUS;
-        queue.write_buffer(
-            &self.params,
-            0,
-            bytemuck::cast_slice(&[WIDTH as f32, scenario.fraction, dt, 0.]),
-        );
+        let mut params: Parameters = [[0.; 4]; 1 + 4 * LOWS_PER_HEMISPHERE];
+        params[0] = [
+            WIDTH as f32,
+            scenario.fraction,
+            dt,
+            scenario.lows.len() as f32,
+        ];
+        for (pair, low) in params[1..].chunks_exact_mut(2).zip(&scenario.lows) {
+            pair[0] = [low.axis.x, low.axis.y, low.axis.z, low.scale];
+            pair[1][0] = low.spin;
+        }
+        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&params));
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);

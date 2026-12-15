@@ -287,7 +287,7 @@ mod tests {
     fn tracers_use_the_velocity_of_the_moisture_field() {
         let scenario = Scenario::new(0.);
         let v = wind_tangent(Vector3::x(), &scenario);
-        let [east, north, _, _] = scenario.air(0., 0.);
+        let [east, north, ..] = scenario.air(0., 0.);
         assert_eq!(v, Vector3::new(0., north as f64, -(east as f64)));
     }
 

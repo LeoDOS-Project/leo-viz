@@ -3,18 +3,28 @@
 
 #[cfg(test)]
 use super::atmosphere::Timeline;
-use super::atmosphere::{self, Field, HEIGHT, RADIUS, STEP, WIDTH};
+use super::atmosphere::{self, Column, Field, HEIGHT, RADIUS, STEP, WIDTH};
 use nalgebra::Vector3;
 
 // Visible extinction of liquid droplets, effective radius 12 micrometres.
 const EXTINCTION: f32 = 3. / (2. * 1000. * 12.0e-6);
 const TURBULENCE_SECONDS: f64 = 21600.;
 
+// Differential rotation around the same pressure centres that force
+// the solver. Use Earth-centred coordinates to cross the dateline.
+#[derive(Clone, Copy)]
+pub(super) struct Circulation {
+    pub axis: Vector3<f32>,
+    pub scale: f32,
+    pub spin: f32,
+}
+
 #[derive(Clone)]
 pub struct Scenario {
     pub fields: [Field; 2],
     pub fraction: f32,
     pub detail: [f32; 4],
+    pub(super) lows: Vec<Circulation>,
 }
 
 #[cfg(test)]
@@ -31,6 +41,19 @@ impl Scenario {
         let epoch = age.floor() as i64;
         let seed = |e: i64| ((e as u32).wrapping_mul(0x9e3779b9) >> 22) as f32;
         Scenario {
+            lows: [-1., 1.]
+                .into_iter()
+                .flat_map(|h| atmosphere::extratropical_lows(seconds / 86400., h))
+                .map(|l| {
+                    let (s, c) = l.lat.sin_cos();
+                    let (a, b) = l.lon.sin_cos();
+                    Circulation {
+                        axis: Vector3::new(c * b, s, c * a),
+                        scale: 2. / l.radius.powi(2),
+                        spin: l.lat.signum() * 3.2 * (l.strength * l.twist * 0.27).tanh(),
+                    }
+                })
+                .collect(),
             fields,
             fraction: seconds.rem_euclid(STEP) as f32 / STEP as f32,
             detail: [
@@ -69,7 +92,7 @@ impl Scenario {
 
     // Follow air forward from the earlier frame and back from the later
     // frame. This is also evaluated on a 768 x 384 grid by atmosphere.wgsl.
-    pub(super) fn air(&self, lon: f32, lat: f32) -> [f32; 4] {
+    pub(super) fn air(&self, lon: f32, lat: f32) -> Column {
         let [x, y] = Self::grid_position(lon, lat);
         let t = self.fraction;
         let [u, v] = self.velocity_at(x, y);
@@ -79,12 +102,44 @@ impl Scenario {
         let dy = -v * dt;
         let a = atmosphere::sample(&self.fields[0], x - t * dx, y - t * dy);
         let b = atmosphere::sample(&self.fields[1], x + (1. - t) * dx, y + (1. - t) * dy);
-        [u, v, mix(a[2], b[2]), mix(a[3], b[3])]
+        let root = mix(a[3], b[3]);
+        let scale = root.powi(3);
+        [
+            u,
+            v,
+            mix(a[2], b[2]),
+            root * scale,
+            mix(a[4], b[4]) * scale,
+            mix(a[5], b[5]) * scale,
+            mix(a[6], b[6]),
+            mix(a[7], b[7]),
+        ]
+    }
+
+    // Rodrigues rotation with a smooth falloff. Mirrored in atmosphere.wgsl.
+    fn circulation(&self, p: Vector3<f32>) -> (Vector3<f32>, f32) {
+        let mut disp = Vector3::<f32>::zeros();
+        let mut influence = 0.0_f32;
+        for &Circulation { axis, scale, spin } in &self.lows {
+            let cos_distance = axis.dot(&p);
+            let d2 = (1. - cos_distance).max(0.) * scale;
+            if d2 > 9. {
+                continue;
+            }
+            let amount = ((-0.53 * d2).exp() - 0.0085).max(0.);
+            let (s, c) = (spin * amount).sin_cos();
+            disp += (axis * cos_distance - p) * (1. - c) + axis.cross(&p) * s;
+            influence = influence.max((spin.abs() * 0.72 * amount).min(1.));
+        }
+        (disp, influence)
     }
 
     pub fn optical_depth(&self, lon: f64, lat: f64) -> f32 {
         let (lon, lat) = ((lon as f32).to_radians(), (lat as f32).to_radians());
-        let [u, v, deficit, water] = self.air(lon, lat);
+        let [u, v, height, local_water, ..] = self.air(lon, lat);
+        if local_water <= 0. {
+            return 0.;
+        }
         let (s, c) = lon.sin_cos();
         let (y, r) = lat.sin_cos();
         let p = Vector3::new(r * c, y, r * s);
@@ -96,32 +151,84 @@ impl Scenario {
         // Keep the RMS of unresolved fluctuations steady as one realization
         // replaces another. The flow bends the long axes of frontal bands.
         let norm = (blend * blend + (1. - blend).powi(2)).sqrt().recip();
-        let distort = |mut q: Vector3<f32>, seed: f32| {
-            let bend = noise(q * 4.2 + Vector3::repeat(seed)) * 0.064
-                + noise(q * 15. + Vector3::repeat(seed)) * 0.009;
-            q.y = (q.y + bend) * (1.4 + 1.6 * q.y.abs());
-            q
-        };
-        let (fa, fb) = (distort(a, seed), distort(b, next));
         let n = |x: Vector3<f32>, y: Vector3<f32>, scale: f32| {
             let a = noise(x * scale + Vector3::repeat(seed));
             let b = noise(y * scale + Vector3::repeat(next));
             (a + (b - a) * blend) * norm
         };
-        let fluctuation = 0.52 * n(fa, fb, 12.)
-            + 0.32 * n(fa, fb, 33.)
-            + 0.20 * n(fa, fb, 95.)
-            + 0.21 * n(a, b, 172.)
-            + 0.16 * n(a, b, 410.)
-            + 0.12 * n(a, b, 920.)
-            + 0.07 * n(a, b, 2050.);
-        // Redistribute the simulated liquid within each column. Normalize
-        // the second moment using the measured variance of the noise field.
-        let contrast = 1.65 + 3. * deficit.min(0.25);
-        let factor =
-            (1. + contrast * fluctuation).max(0.).powi(2) / (1. + 0.095 * contrast * contrast);
-        EXTINCTION * water * factor
+        // Advected displacement of the unresolved moisture boundary, in
+        // tangent coordinates. It vanishes towards either polar singularity.
+        let billow = n(a, b, 94.);
+        let cell = n(a, b, 210.);
+        let wx = n(a, b, 16.);
+        let wy = n(a, b, 26.);
+        let [_, _, _, water, low, high, broken, convective] = self.air(
+            lon + 0.021 * wx + 0.009 * billow,
+            lat + r * (0.019 * wy + 0.006 * cell),
+        );
+        if water <= 0. {
+            return 0.;
+        }
+        // Keep small cells in the local flow. Only broad formations and
+        // ribbons follow the turning of the large-scale front.
+        let (disp, influence) = self.circulation(p);
+        let grain = n(a, b, 460.);
+        let fine = 0.16 * n(a, b, 970.) + 0.10 * n(a, b, 2100.);
+        let cluster = n(a, b, 39.);
+        let a = (a + disp).normalize();
+        let b = (b + disp).normalize();
+        let broad = n(a, b, 10.);
+
+        // Warp a separate elongated field for the lifted and sheared layers.
+        let bend = 0.009 * wx + 0.006 * wy - 0.00039 * height * y * (1. - influence);
+        let ribbon = |q: Vector3<f32>| Vector3::new(q.x, (q.y + bend) * 1.65, q.z);
+        let (fa, fb) = (ribbon(a), ribbon(b));
+        let streak = 0.49 * n(fa, fb, 12.) + 0.23 * n(fa, fb, 39.) + 0.18 * billow;
+        let patch = 0.58 * broad + 0.38 * cluster + 0.16 * billow;
+        let edge = 0.14 * grain + fine;
+        // A capped marine layer keeps a sheet between cells. In less stable
+        // air the same low-level water collects in separated updrafts.
+        let deck = 0.35 * patch + 0.71 * streak + 0.24 * cell + 0.34 * edge;
+        let cumulus = 0.60 * patch + 0.28 * billow + 0.34 * cell + 0.80 * edge;
+        let breakup = (1. - (water / 0.09).min(1.)) * broken;
+        let cells = 0.54 * cell + 0.31 * grain + 0.35 * patch + fine;
+        let low_factor = mix(
+            mix(power(deck, 1.4), peaks(cumulus), broken),
+            peaks(cells),
+            breakup,
+        );
+
+        let plume = 1.14 * patch + 0.10 * cell + 0.27 * edge;
+        let veil = streak + 0.19 * wy + 0.20 * cell + 0.60 * edge;
+        let middle = (water - low - high).max(0.);
+        let mid_factor = mix(power(veil, 1.50), peaks(plume), convective);
+        let high_factor = mix(
+            power(veil, 2.4),
+            power(1.14 * patch + 0.12 * billow + 0.21 * edge, 1.75),
+            convective,
+        );
+        // Do not import cloud into dry columns at the edge of a bank.
+        let limit = (2. * local_water / (local_water + water + 0.0001)).min(1.25)
+            * mix(
+                1.,
+                power(streak + 0.28 * patch + 0.18 * wx, 2.2),
+                0.68 * influence,
+            );
+        // Use a larger effective particle radius (25 µm) aloft.
+        EXTINCTION * limit * (low * low_factor + middle * mid_factor + 0.48 * high * high_factor)
     }
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+// Positive optical path with approximate normalization for subgrid variance.
+fn peaks(n: f32) -> f32 {
+    (0.62 + 2.15 * n).max(0.).powi(4) / 1.9
+}
+fn power(n: f32, contrast: f32) -> f32 {
+    (1. + contrast * n).max(0.).powi(2) / (1. + 0.10 * contrast * contrast)
 }
 
 // 3D simplex gradient noise, mirrored in generated_clouds.wgsl.
@@ -184,13 +291,54 @@ mod tests {
 
     #[test]
     fn procedural_detail_cannot_create_water_in_a_dry_column() {
-        let field = std::sync::Arc::new(vec![[5., -2., 0., 0.]; atmosphere::CELLS]);
+        let field = std::sync::Arc::new(vec![[5., -2., 0., 0., 0., 0., 0., 0.]; atmosphere::CELLS]);
         let s = Scenario::from_fields(900., [field.clone(), field]);
         for lat in (-85..85).step_by(5) {
             for lon in (-180..180).step_by(5) {
                 assert_eq!(s.optical_depth(lon as f64, lat as f64), 0.);
             }
         }
+    }
+
+    #[test]
+    fn wet_to_dry_transition_preserves_layers_and_tapers_to_zero() {
+        let mut columns = vec![[0.; 8]; atmosphere::CELLS];
+        // Last two columns at the dateline are wet, with a quarter of
+        // their water in low cloud. The cells to the east are dry.
+        for row in columns.chunks_exact_mut(WIDTH) {
+            row[WIDTH - 2..].fill([0., 0., 0., 0.5, 0.125, 0.375, 0., 0.]);
+        }
+        let field = std::sync::Arc::new(columns);
+        let s = Scenario::from_fields(900., [field.clone(), field]);
+        let dx = std::f32::consts::TAU / WIDTH as f32;
+        let edge = |x| s.air(std::f32::consts::PI + x * dx, 0.);
+        let [_, _, _, water, low, high, ..] = edge(0.);
+        assert!((edge(-1.)[3] - 0.0625).abs() < 1e-6);
+        assert!(water > 0. && water < 0.01);
+        assert!((low / water - 0.25).abs() < 1e-6 && (low + high - water).abs() < 1e-6);
+        assert_eq!(edge(1.)[3], 0.);
+        for lat in -75..75 {
+            assert_eq!(s.optical_depth(-178.8, lat as f64), 0.);
+        }
+    }
+
+    #[test]
+    fn unstable_low_cloud_breaks_into_more_gaps_at_equal_water_path() {
+        let gaps = |broken| {
+            let field = std::sync::Arc::new(vec![
+                [0., 0., 0., 0.5, 0.5, 0., broken, 0.];
+                atmosphere::CELLS
+            ]);
+            let s = Scenario::from_fields(7200., [field.clone(), field]);
+            (0..720)
+                .filter(|i| s.optical_depth(*i as f64 / 2. - 180., -10.) < 0.3)
+                .count()
+        };
+        let (sheet, cells) = (gaps(0.), gaps(1.));
+        assert!(
+            cells > sheet + 100,
+            "{cells} gaps in broken cloud vs {sheet} in a sheet"
+        );
     }
 
     #[test]

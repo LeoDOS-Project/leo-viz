@@ -1321,3 +1321,52 @@ fn tile_fades_blend_geographic_layers_and_fall_back_to_the_base_image() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a native GPU adapter and Earth terrain"]
+fn gpu_weather_globes_at_one_clock_time() {
+    let mut harness = Harness::new();
+    let terrain = image::open(crate::texture::asset_path("textures/earth/earth_4k.jpg"))
+        .unwrap()
+        .into_rgb8();
+    let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
+    gpu.textures.insert(
+        key(),
+        upload_rgb_texture(
+            &harness.device,
+            &harness.queue,
+            terrain.width(),
+            terrain.height(),
+            terrain.as_raw(),
+        ),
+    );
+    gpu.generated_clouds = Some(Scenario::new(1_797_217_200.0));
+    for (name, lon, lat) in [
+        ("africa", 10.0_f64, 10.0_f64),
+        ("pacific", 165.0, -6.0),
+        ("atlantic", -33.0, -39.0),
+    ] {
+        let rotation = lat_lon_to_matrix(lat.to_radians(), lon.to_radians());
+        let mut globe = callback(name, &rotation, &bounds(3, 0, 0, 8, 8));
+        globe.has_detail = false;
+        globe.uniforms.uv_etc[2] = 0.97;
+        globe.uniforms.flags_b[0] = 0.0;
+        globe.uniforms.flags_c[3] = 1.0;
+        let pixels = harness.render(std::slice::from_ref(&globe), &[0]);
+        if let Ok(dir) = std::env::var("LEO_VIZ_WEATHER_PREVIEW") {
+            let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+            image::save_buffer(path, &pixels, SIZE, SIZE, image::ColorType::Rgba8).unwrap();
+        }
+        // Switching to a terrain-only view and back must not change weather.
+        globe.uniforms.flags_c[3] = 0.0;
+        let clear = harness.render(std::slice::from_ref(&globe), &[0]);
+        globe.uniforms.flags_c[3] = 1.0;
+        assert!(pixels == harness.render(&[globe], &[0]));
+        let changed = pixels
+            .chunks_exact(4)
+            .zip(clear.chunks_exact(4))
+            .filter(|(a, b)| a[0].abs_diff(b[0]) > 25)
+            .count();
+        assert!((80_000..650_000).contains(&changed), "{name} {changed}");
+    }
+}

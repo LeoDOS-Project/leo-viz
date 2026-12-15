@@ -816,7 +816,7 @@ impl GpuResources {
                 bgl_texture(7),
                 bgl_texture(8),
                 bgl_texture(9),
-                bgl_texture(10),
+                bgl_texture_array(10),
             ],
         });
         let sun_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -851,7 +851,7 @@ impl GpuResources {
                 bgl_sampler(3),
                 bgl_texture(4),
                 bgl_texture(5),
-                bgl_texture(6),
+                bgl_texture_array(6),
             ],
         });
 
@@ -1939,12 +1939,23 @@ fn bgl_sampler(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 fn bgl_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    bgl_sampled_texture(binding, wgpu::TextureViewDimension::D2)
+}
+
+fn bgl_texture_array(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    bgl_sampled_texture(binding, wgpu::TextureViewDimension::D2Array)
+}
+
+fn bgl_sampled_texture(
+    binding: u32,
+    view_dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
+            view_dimension,
             multisampled: false,
         },
         count: None,
@@ -2570,7 +2581,7 @@ struct Uniforms {
 @group(0) @binding(7) var t_stars: texture_2d<f32>;
 @group(0) @binding(8) var t_ring: texture_2d<f32>;
 @group(0) @binding(9) var t_detail_previous: texture_2d<f32>;
-@group(0) @binding(10) var t_weather: texture_2d<f32>;
+@group(0) @binding(10) var t_weather: texture_2d_array<f32>;
 ",
 include_str!("weather/generated_clouds.wgsl"),
 "
@@ -3137,7 +3148,7 @@ struct Uniforms {
 @group(0) @binding(3) var samp_c: sampler;
 @group(0) @binding(4) var t_detail: texture_2d<f32>;
 @group(0) @binding(5) var t_detail_previous: texture_2d<f32>;
-@group(0) @binding(6) var t_weather: texture_2d<f32>;
+@group(0) @binding(6) var t_weather: texture_2d_array<f32>;
 ",
 include_str!("weather/generated_clouds.wgsl"),
 "

@@ -46,45 +46,76 @@ fn transported(a: vec3f, b: vec3f, blend: f32, scale: f32) -> f32 {
     return mix(cloud_billows(a*scale+d.y),cloud_billows(b*scale+d.z),blend)*norm;
 }
 
-fn distorted(q: vec3f, seed: f32) -> vec3f {
-    let bend = cloud_billows(q*4.2+seed)*0.064+cloud_billows(q*15.0+seed)*0.009;
-    return vec3f(q.x,(q.y+bend)*(1.4+1.6*abs(q.y)),q.z);
+// Keep the layer response in sync with Scenario::optical_depth.
+fn cloud_sheet(n: f32, contrast: f32) -> f32 {
+    let v = max(1.0 + contrast*n, 0.0);
+    return v*v / (1.0 + 0.10*contrast*contrast);
+}
+fn cloud_peaks(n: f32) -> f32 {
+    let v = max(0.62 + 2.15*n, 0.0);
+    return v*v*v*v / 1.9;
 }
 
 @diagnostic(off, derivative_uniformity)
 fn generated_optical_depth(lat_lon: vec2f) -> f32 {
     let uv = vec2f(0.5+lat_lon.y/6.283185307, 0.5-lat_lon.x/3.141592654);
-    let air = textureSampleLevel(t_weather, samp_r, uv, 0.0);
+    let air = textureSampleLevel(t_weather, samp_r, uv, 0, 0.0);
     let s = sin(lat_lon.y);
     let c = cos(lat_lon.y);
     let y = sin(lat_lon.x);
     let r = cos(lat_lon.x);
     let p = vec3f(r*c,y,r*s);
+    let pixel = max(length(dpdx(p)),length(dpdy(p)));
+    if air.w <= 0.0 { return 0.0; }
     let wind = vec3f(-s*air.x-y*c*air.y, r*air.y, c*air.x-y*s*air.y);
     let d = u.generated_clouds.detail;
-    let a = normalize(p-wind*(d.w*d.x));
-    let b = normalize(p+wind*(d.w*(1.0-d.x)));
+    let original_a = normalize(p-wind*(d.w*d.x));
+    let original_b = normalize(p+wind*(d.w*(1.0-d.x)));
     let blend = smoothstep(0.0,1.0,d.x);
-    let fa = distorted(a,d.y);
-    let fb = distorted(b,d.z);
-    var fluctuation = 0.52*transported(fa,fb,blend,12.0)
-        +0.32*transported(fa,fb,blend,33.0)
-        +0.20*transported(fa,fb,blend,95.0)
-        +0.21*transported(a,b,blend,172.0)
-        +0.16*transported(a,b,blend,410.0)
-        +0.12*transported(a,b,blend,920.0)
-        +0.07*transported(a,b,blend,2050.0);
-    // Finer turbulence is only visible when zoomed in. The optical model
-    // uses the same resolved terms at all camera scales.
-    let pixel = max(length(dpdx(p)),length(dpdy(p)));
+    let wx = transported(original_a,original_b,blend,16.0);
+    let wy = transported(original_a,original_b,blend,26.0);
+    let billow = transported(original_a,original_b,blend,94.0);
+    let cell = transported(original_a,original_b,blend,210.0);
+    let shifted = uv + vec2f((0.021*wx+0.009*billow)/6.283185307, -r*(0.019*wy+0.006*cell)/3.141592654);
+    // Reconstruct water paths after the last stage of interpolation.
+    let root = textureSampleLevel(t_weather,samp_r,shifted,0,0.0).w;
+    if root <= 0.0 { return 0.0; }
+    let scale = root*root*root;
+    let water = root*scale;
+    let local_water = air.w*air.w*air.w*air.w;
+    let layers = textureSampleLevel(t_weather,samp_r,shifted,1,0.0)*vec4f(scale,scale,1.0,1.0);
+    let grain = transported(original_a,original_b,blend,460.0);
+    var fine = 0.16*transported(original_a,original_b,blend,970.0) + 0.10*transported(original_a,original_b,blend,2100.0);
+    // Only the display adds turbulence below the shared footprint scale.
     if pixel < 0.00015 {
-        fluctuation += 0.085*(1.0-smoothstep(0.00004,0.00015,pixel))*transported(a,b,blend,3800.0)
-            +0.050*(1.0-smoothstep(0.00001,0.00005,pixel))*transported(a,b,blend,10500.0)
-            +0.026*(1.0-smoothstep(0.000003,0.000018,pixel))*transported(a,b,blend,35000.0);
+        fine += 0.085*(1.0-smoothstep(0.00004,0.00015,pixel))*transported(original_a,original_b,blend,3800.0)
+            +0.050*(1.0-smoothstep(0.00001,0.00005,pixel))*transported(original_a,original_b,blend,10500.0)
+            +0.026*(1.0-smoothstep(0.000003,0.000018,pixel))*transported(original_a,original_b,blend,35000.0);
     }
-    let contrast = 1.65 + 3.0*min(air.z,0.25);
-    let amplitude = max(1.0+contrast*fluctuation,0.0);
-    return 125.0 * air.w * amplitude * amplitude / (1.0+0.095*contrast*contrast);
+    let flow = textureSampleLevel(t_weather,samp_r,uv,2,0.0);
+    let a = normalize(original_a+flow.xyz);
+    let b = normalize(original_b+flow.xyz);
+    let broad = transported(a,b,blend,10.0);
+    let cluster = transported(original_a,original_b,blend,39.0);
+    let bend = 0.009*wx+0.006*wy-0.00039*air.z*y*(1.0-flow.w);
+    let fa = vec3f(a.x,(a.y+bend)*1.65,a.z);
+    let fb = vec3f(b.x,(b.y+bend)*1.65,b.z);
+    let streak = 0.49*transported(fa,fb,blend,12.0)+0.23*transported(fa,fb,blend,39.0)+0.18*billow;
+    let clusters = 0.58*broad+0.38*cluster+0.16*billow;
+    let edge = 0.14*grain+fine;
+    let deck = 0.35*clusters+0.71*streak+0.24*cell+0.34*edge;
+    let cumulus = 0.60*clusters+0.28*billow+0.34*cell+0.80*edge;
+    let breakup = (1.0-min(water/0.09,1.0))*layers.z;
+    let cells = 0.54*cell+0.31*grain+0.35*clusters+fine;
+    let low_factor = mix(mix(cloud_sheet(deck,1.4),cloud_peaks(cumulus),layers.z),cloud_peaks(cells),breakup);
+    let plume = 1.14*clusters+0.10*cell+0.27*edge;
+    let veil = streak+0.19*wy+0.20*cell+0.60*edge;
+    let middle = max(water-layers.x-layers.y,0.0);
+    let mid_factor = mix(cloud_sheet(veil,1.50),cloud_peaks(plume),layers.w);
+    let high_factor = mix(cloud_sheet(veil,2.4),cloud_sheet(1.14*clusters+0.12*billow+0.21*edge,1.75),layers.w);
+    let limit = min(2.0*local_water/(local_water+water+0.0001),1.25)
+        *mix(1.0,cloud_sheet(streak+0.28*clusters+0.18*wx,2.2),0.68*flow.w);
+    return 125.0*limit*(layers.x*low_factor+middle*mid_factor+0.48*layers.y*high_factor);
 }
 
 fn apply_generated_clouds(terrain: vec3f, tau: f32, light: f32) -> vec3f {
