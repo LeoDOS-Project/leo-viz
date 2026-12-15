@@ -448,6 +448,8 @@ impl ViewerState {
                         }
                     });
                     wind_controls(ui, &mut tab.settings, has_earth);
+                    ui.add_enabled_ui(has_earth, |ui| tab.settings.heatmap.ui(ui))
+                        .response.on_disabled_hover_text("Available for Earth only");
                 });
                 ui.label(egui::RichText::new("Application").strong());
                 ui.indent("planet_application", |ui| {

@@ -1,5 +1,7 @@
 struct GeneratedClouds {
     detail: vec4f,
+    overlay: vec4f,
+    colors: array<vec4f, 5>,
 };
 
 fn generated_hash(cell: vec3i) -> u32 {
@@ -124,4 +126,29 @@ fn apply_generated_clouds(terrain: vec3f, tau: f32, light: f32) -> vec3f {
     let reflectance = tau/(tau+5.0);
     let cloud = mix(vec3f(0.70,0.79,0.88),vec3f(1.0),reflectance)*light;
     return mix(terrain,cloud,reflectance);
+}
+
+// Both projections sample the same Earth-fixed field. Keep a little
+// terrain contrast for orientation, including when night shading is on.
+fn draw_atmosphere(terrain: vec3f, lat_lon: vec2f, light: f32) -> vec3f {
+    let settings = u.generated_clouds.overlay;
+    let channel = u32(settings.x);
+    var color = terrain;
+    if channel > 0u {
+        let uv = vec2f(0.5+lat_lon.y/6.283185307, 0.5-lat_lon.x/3.141592654);
+        var value: f32;
+        if channel == 5u {
+            value = length(textureSampleLevel(t_weather, samp_r, uv, 0, 0.0).xy);
+        } else {
+            value = textureSampleLevel(t_weather, samp_r, uv, 3, 0.0)[channel-1u];
+        }
+        let t = 4.0 * clamp((value-settings.y)/(settings.z-settings.y),0.0,1.0);
+        let i = min(u32(t), 3u);
+        let ramp = mix(u.generated_clouds.colors[i], u.generated_clouds.colors[i+1u], t-f32(i));
+        color = mix(terrain, ramp.rgb, 0.82);
+    }
+    if settings.w > 0.5 {
+        color = apply_generated_clouds(color, generated_optical_depth(lat_lon), light);
+    }
+    return color;
 }

@@ -64,7 +64,7 @@ impl Scene {
             _ => None,
         }
     }
-    fn inverse(&self, transform: &PlotTransform, pos: egui::Pos2) -> Option<[f64; 2]> {
+    pub(crate) fn inverse(&self, transform: &PlotTransform, pos: egui::Pos2) -> Option<[f64; 2]> {
         let p = transform.value_from_position(pos);
         match self {
             Self::Map(projection) => {

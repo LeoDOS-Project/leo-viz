@@ -16,7 +16,7 @@ fn sample_frame(p: vec2f, frame: i32, layer: i32) -> vec4f {
     let b = (a+1) % w;
     let j = (xy.y + frame*h)*w;
     let k = (min(xy.y+1, h-1) + frame*h)*w;
-    return mix(mix(frames[2*(j+a)+layer], frames[2*(j+b)+layer], f.x), mix(frames[2*(k+a)+layer], frames[2*(k+b)+layer], f.x), f.y);
+    return mix(mix(frames[3*(j+a)+layer], frames[3*(j+b)+layer], f.x), mix(frames[3*(k+a)+layer], frames[3*(k+b)+layer], f.x), f.y);
 }
 
 // Differential rotation of broad formations, mirrored in Scenario::circulation.
@@ -52,4 +52,6 @@ fn interpolate(@builtin(global_invocation_id) id: vec3u) {
     textureStore(field, vec2i(id.xy), 0, vec4f(wind,moisture));
     textureStore(field, vec2i(id.xy), 1, layers);
     textureStore(field, vec2i(id.xy), 2, circulation(uv));
+    let diagnostics = mix(sample_frame(p-t*d,0,2), sample_frame(p+(1.0-t)*d,1,2),t);
+    textureStore(field, vec2i(id.xy), 3, diagnostics);
 }

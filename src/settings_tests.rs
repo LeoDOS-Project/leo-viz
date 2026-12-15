@@ -110,6 +110,7 @@ fn planet_settings_group_rendering_and_application_controls() {
         "Cloud cover",
         "Wind",
         "Simulated wind",
+        "Heatmap",
         "Application",
         "None",
         "Earth Observation",
@@ -249,6 +250,32 @@ fn weather_controls_leave_clock_and_pushbroom_settings_alone() {
     assert!(!settings.animate && !settings.pushbroom.enabled);
     assert_eq!(settings.time, 1234.0);
     assert_eq!(settings.speed, -3600.0);
+}
+
+#[test]
+fn atmosphere_heatmaps_have_units_and_are_independent_of_clouds_and_wind() {
+    use crate::weather::heatmap::Mode;
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let initial = &app.viewer.tabs[0].settings;
+    assert!(!initial.heatmap.enabled());
+    settings_frame(&mut app, &ctx, vec![]);
+    click_settings(&mut app, &ctx, "Off");
+    click_settings(&mut app, &ctx, "Temperature");
+    let labels = settings_frame(&mut app, &ctx, vec![]);
+    assert!(rect(&labels, "950 hPa").top() > rect(&labels, "Heatmap").top());
+    assert!(rect(&labels, "40 °C").top() > rect(&labels, "950 hPa").top());
+    click_settings(&mut app, &ctx, "550 hPa");
+    let labels = settings_frame(&mut app, &ctx, vec![]);
+    assert!(labels.iter().any(|(s, _)| s == "-60 °C"));
+    for (mode, label) in [(Mode::Humidity, "100 %"), (Mode::Wind, "40 m/s")] {
+        app.viewer.tabs[0].settings.heatmap.mode = mode;
+        let labels = settings_frame(&mut app, &ctx, vec![]);
+        assert!(labels.iter().any(|(s, _)| s == label));
+        assert_eq!(labels.iter().any(|(s, _)| s == "550 hPa"), mode == Mode::Humidity);
+    }
+    let settings = &app.viewer.tabs[0].settings;
+    assert!(!settings.show_simulated_clouds && !settings.show_wind);
 }
 
 #[test]

@@ -4268,11 +4268,11 @@ impl ViewerState {
         } else {
             None
         };
-        let show_simulated_clouds = on_earth
-            && settings.show_simulated_clouds
-            && tab_idx == self.active_tab_idx;
-        let show_clouds = settings.show_clouds && !show_simulated_clouds;
-        let measure_clouds = show_simulated_clouds
+        let active_earth = on_earth && tab_idx == self.active_tab_idx;
+        let show_atmosphere = active_earth
+            && (settings.show_simulated_clouds || settings.heatmap.enabled());
+        let show_clouds = settings.show_clouds && !show_atmosphere;
+        let measure_clouds = active_earth && settings.show_simulated_clouds
             && pushbroom_settings.enabled
             && self.tabs[tab_idx].planets.iter().position(|planet| {
                 planet.celestial_body == CelestialBody::Earth
@@ -4451,7 +4451,7 @@ impl ViewerState {
                             show_sun,
                             earth_fixed_camera,
                             show_clouds,
-                            show_simulated_clouds,
+                            show_atmosphere,
                             show_day_night,
                             show_city_lights,
                             show_stars,
@@ -4900,7 +4900,7 @@ impl ViewerState {
                             gpu_available,
                             planet_projection,
                             detail_bounds,
-                            show_simulated_clouds,
+                            show_atmosphere,
                             &if celestial_body == CelestialBody::Earth {
                                 self.aoi_generator.overlays()
                             } else {

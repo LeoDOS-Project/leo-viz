@@ -1512,7 +1512,7 @@ pub fn draw_3d_view(
         show_sun,
         earth_fixed_camera,
         show_clouds,
-        show_simulated_clouds,
+        show_atmosphere,
         show_day_night,
         show_city_lights,
         show_stars,
@@ -1629,7 +1629,7 @@ pub fn draw_3d_view(
                 has_rings_f,
                 ring_inner,
             ],
-            flags_c: [ring_outer, adams, eps, u8::from(show_simulated_clouds) as f32],
+            flags_c: [ring_outer, adams, eps, u8::from(show_atmosphere) as f32],
             generated_clouds: Default::default(),
         };
 
@@ -6329,7 +6329,7 @@ pub fn draw_map_view(
     gpu_available: bool,
     projection_kind: crate::projection::ProjectionKind,
     detail: Option<DetailLayer>,
-    show_simulated_clouds: bool,
+    show_atmosphere: bool,
     generated_aois: &[(&Arc<crate::aoi::preview::Preview>, f32, f32)],
     selected_aoi: Option<(&Arc<crate::aoi::preview::Preview>, usize)>,
     areas_of_interest: &[AreaOfInterest],
@@ -6812,7 +6812,7 @@ pub fn draw_map_view(
                     projection_kind,
                     bounds,
                     detail,
-                    show_simulated_clouds,
+                    show_atmosphere,
                 ),
             ),
         );

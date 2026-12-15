@@ -3042,9 +3042,9 @@ impl eframe::App for App {
 
         let viewer = &mut self.viewer;
         let tab = &viewer.tabs[viewer.active_tab_idx];
-        let show_clouds = tab.settings.show_simulated_clouds
-            && tab.settings.view_mode == crate::config::ViewMode::Planet
+        let earth = tab.settings.view_mode == crate::config::ViewMode::Planet
             && tab.planets.iter().any(|planet| planet.celestial_body == CelestialBody::Earth);
+        let show_clouds = earth && tab.settings.show_simulated_clouds;
         if !show_clouds
             || !tab.settings.pushbroom.enabled
             || viewer.weather.footprint.as_ref().is_some_and(|report| report.tab != viewer.active_tab_idx)
@@ -3053,12 +3053,14 @@ impl eframe::App for App {
         }
         if let Some(rs) = &viewer.render_state {
             // Never display cloud data from another Clock interval during a seek.
-            let scenario = show_clouds.then(|| {
+            let scenario = (show_clouds || (earth && tab.settings.heatmap.enabled())).then(|| {
                 let time = crate::weather::clock_seconds(viewer.start_timestamp, tab.settings.time);
                 viewer.weather.scenario(ctx, time)
             }).flatten();
             if let Some(gpu) = rs.renderer.write().callback_resources.get_mut::<GpuResources>() {
                 gpu.generated_clouds = scenario;
+                gpu.heatmap = tab.settings.heatmap;
+                gpu.draw_clouds = show_clouds;
             }
         }
 

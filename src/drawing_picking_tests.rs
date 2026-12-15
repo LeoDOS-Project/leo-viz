@@ -86,7 +86,7 @@ fn flags() -> View3DFlags {
         show_sun: false,
         earth_fixed_camera: true,
         show_clouds: false,
-        show_simulated_clouds: false,
+        show_atmosphere: false,
         show_day_night: false,
         show_city_lights: false,
         show_stars: false,

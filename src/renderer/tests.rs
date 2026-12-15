@@ -49,11 +49,101 @@ fn pixel(frame: &[u8], x: u32, y: u32) -> [u8; 4] {
 
 #[test]
 #[ignore = "requires a native GPU adapter"]
+fn gpu_atmosphere_heatmaps_match_the_clock_and_legend() {
+    use crate::weather::heatmap::{Heatmap, Mode};
+    let mut harness = Harness::new();
+    let mut map = map_callback(MAP_PROJECTIONS[0], [-180., 180., -90., 90.], None);
+    map.show_atmosphere = true;
+    let scenario = Scenario::new(1_797_217_955.0);
+    let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
+    gpu.generated_clouds = Some(scenario.clone());
+    gpu.draw_clouds = false;
+    gpu.map_texture_view = Some(upload_rgb_texture(
+        &harness.device,
+        &harness.queue,
+        1,
+        1,
+        &[0, 0, 0],
+    ));
+    let terrain = image::open(crate::texture::asset_path("textures/earth/earth_4k.jpg"))
+        .unwrap()
+        .into_rgb8();
+    gpu.textures.insert(
+        key(),
+        upload_rgb_texture(
+            &harness.device,
+            &harness.queue,
+            terrain.width(),
+            terrain.height(),
+            terrain.as_raw(),
+        ),
+    );
+    let rotation = lat_lon_to_matrix(0.35, 0.1);
+    let mut globe = callback("heatmap", &rotation, &bounds(3, 0, 0, 8, 8));
+    globe.has_detail = false;
+    globe.uniforms.uv_etc[2] = 0.97;
+    globe.uniforms.flags_b[0] = 0.;
+    globe.uniforms.flags_c[3] = 1.;
+    let mut last = Vec::new();
+    for (mode, upper, name) in [
+        (Mode::Temperature, false, "temperature"),
+        (Mode::Temperature, true, "temperature-high"),
+        (Mode::Humidity, false, "humidity"),
+        (Mode::Humidity, true, "humidity-high"),
+        (Mode::Wind, false, "wind"),
+    ] {
+        let heatmap = Heatmap { mode, upper };
+        harness.resources.get_mut::<GpuResources>().unwrap().heatmap = heatmap;
+        let pixels = harness.render(std::slice::from_ref(&map), &[0]);
+        let (min, max, _) = heatmap.range();
+        let colors = heatmap.colors();
+        let mut errors = Vec::new();
+        for x in (4..SIZE).step_by(27) {
+            for y in (4..SIZE).step_by(27) {
+                let lon = 360. * (x as f32 + 0.5) / SIZE as f32 - 180.;
+                let lat = 90. - 180. * (y as f32 + 0.5) / SIZE as f32;
+                let air = scenario.air(lon.to_radians(), lat.to_radians());
+                let value = match mode {
+                    Mode::Temperature => air[if upper { 10 } else { 8 }],
+                    Mode::Humidity => air[if upper { 11 } else { 9 }],
+                    Mode::Wind => air[0].hypot(air[1]),
+                    Mode::Off => unreachable!(),
+                };
+                let t = 4. * ((value - min) / (max - min)).clamp(0., 1.);
+                let i = (t as usize).min(3);
+                let f = t - i as f32;
+                for (j, actual) in pixel(&pixels, x, y)[..3].iter().enumerate() {
+                    let expected =
+                        0.82 * (colors[i][j] as f32 * (1. - f) + colors[i + 1][j] as f32 * f);
+                    errors.push((expected - *actual as f32).abs());
+                }
+            }
+        }
+        let mean = errors.iter().sum::<f32>() / errors.len() as f32;
+        assert!(mean < 2., "{name} mean error {mean}");
+        let pixels = harness.render(std::slice::from_ref(&globe), &[0]);
+        assert!(pixels != last);
+        if let Ok(dir) = std::env::var("LEO_VIZ_WEATHER_PREVIEW") {
+            let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+            image::save_buffer(path, &pixels, SIZE, SIZE, image::ColorType::Rgba8).unwrap();
+        }
+        last = pixels;
+    }
+    harness
+        .resources
+        .get_mut::<GpuResources>()
+        .unwrap()
+        .draw_clouds = true;
+    assert!(last != harness.render(&[globe], &[0]));
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter"]
 fn gpu_generated_clouds_match_the_footprint_field_after_a_week() {
     let mut harness = Harness::new();
     let [west, east, south, north] = [-90.0, 30.0, 0.0, 65.0];
     let mut map = map_callback(MAP_PROJECTIONS[0], [west, east, south, north], None);
-    map.show_simulated_clouds = true;
+    map.show_atmosphere = true;
     let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
     gpu.map_texture_view = Some(upload_rgb_texture(
         &harness.device,
@@ -128,7 +218,7 @@ fn gpu_clouds_resolve_smaller_formations_at_close_zoom() {
         [lon - 0.09, lon + 0.09, 33.91, 34.09],
         None,
     );
-    map.show_simulated_clouds = true;
+    map.show_atmosphere = true;
     let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
     gpu.map_texture_view = Some(upload_rgb_texture(
         &harness.device,

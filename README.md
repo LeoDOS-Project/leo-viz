@@ -618,9 +618,18 @@ compute profiles remain editable.
 
 In the Earth view, turn on **Atmosphere → Clouds → Cloud cover**. The Clock
 controls the atmosphere. **Simulated wind** shows the local direction of
-transport, weighted towards the levels carrying cloud water. Streaks move at
-an illustrative speed and stop when the Clock pauses. A small number move
-from crowded areas into gaps during playback.
+transport, weighted towards the levels carrying cloud water. Streaks keep
+a length of nine screen points as you zoom. They move at an illustrative
+speed and stop when the Clock pauses. A small number move from crowded
+areas into gaps during playback.
+
+**Atmosphere → Heatmap** colors the globe or flat map by temperature (°C),
+relative humidity (%) or wind speed (m/s). The legend shows the active
+scale. Temperature and humidity sample the 950 or 550 hPa model level.
+The lower level can fall below high terrain. Wind speed uses the same
+horizontal transport velocity as the streaks. Heatmaps start off and
+work independently of cloud cover and wind streaks. They interpolate
+the 192 × 96 simulation grid and add no local detail at closer zooms.
 
 Every five simulated minutes, **Coverage** counts how many of 4,050 equal-area
 samples have a visible optical depth of at least 0.3. This threshold is a

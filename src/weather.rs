@@ -3,6 +3,7 @@
 mod atmosphere;
 pub(crate) mod generated;
 pub(crate) mod gpu;
+pub(crate) mod heatmap;
 mod scheduler;
 mod thermodynamics;
 pub(crate) mod wind;

@@ -100,6 +100,8 @@ pub struct PlanetUniforms {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GeneratedCloudUniforms {
     detail: [f32; 4],
+    overlay: [f32; 4],
+    colors: [[f32; 4]; 5],
 }
 
 impl Default for GeneratedCloudUniforms {
@@ -598,6 +600,8 @@ pub struct GpuResources {
     pub textures: HashMap<(CelestialBody, Skin, TextureResolution), wgpu::TextureView>,
     pub cloud_textures: HashMap<TextureResolution, wgpu::TextureView>,
     pub generated_clouds: Option<Scenario>,
+    pub heatmap: crate::weather::heatmap::Heatmap,
+    pub draw_clouds: bool,
     atmosphere: AtmosphereGpu,
     pub night_texture: Option<wgpu::TextureView>,
     pub star_texture: Option<wgpu::TextureView>,
@@ -1176,6 +1180,8 @@ impl GpuResources {
             textures: HashMap::new(),
             cloud_textures: HashMap::new(),
             generated_clouds: None,
+            heatmap: Default::default(),
+            draw_clouds: true,
             atmosphere: AtmosphereGpu::new(device),
             night_texture: None,
             star_texture: None,
@@ -1280,8 +1286,11 @@ impl GpuResources {
     ) -> Option<GeneratedCloudUniforms> {
         let scenario = self.generated_clouds.as_ref()?;
         self.atmosphere.prepare(queue, encoder, scenario);
+        let (min, max, _) = self.heatmap.range();
         Some(GeneratedCloudUniforms {
             detail: scenario.detail,
+            overlay: [self.heatmap.channel() as f32, min, max, u8::from(self.draw_clouds) as f32],
+            colors: self.heatmap.colors().map(|[r, g, b]| [r, g, b, 255].map(|v| f32::from(v) / 255.0)),
         })
     }
 
@@ -2430,7 +2439,7 @@ pub struct MapPaintCallback {
     pub projection: crate::projection::ProjectionKind,
     pub bounds: [f64; 4],
     pub detail: Option<DetailLayer>,
-    pub show_simulated_clouds: bool,
+    pub show_atmosphere: bool,
 }
 
 impl MapPaintCallback {
@@ -2439,14 +2448,14 @@ impl MapPaintCallback {
         projection: crate::projection::ProjectionKind,
         bounds: [f64; 4],
         detail: Option<DetailLayer>,
-        show_simulated_clouds: bool,
+        show_atmosphere: bool,
     ) -> Self {
         Self {
             view_id,
             projection,
             bounds,
             detail,
-            show_simulated_clouds,
+            show_atmosphere,
         }
     }
 }
@@ -2468,7 +2477,7 @@ impl CallbackTrait for MapPaintCallback {
         gpu.map_bind_groups
             .retain(|_, slot| slot.texture_gen == generation);
         let mut uniforms = MapUniforms::new(self.projection, self.bounds, self.detail);
-        if self.show_simulated_clouds {
+        if self.show_atmosphere {
             if let Some(clouds) = gpu.generated_cloud_uniforms(queue, encoder) {
                 uniforms.origin[3] = 1.0;
                 uniforms.generated_clouds = clouds;
@@ -2847,8 +2856,7 @@ fn sample_relative_detail(image: texture_2d<f32>, coordinates: vec4f, delta: vec
         if show_day_night > 0.5 {
             light = smoothstep(-0.09, 0.08, sun_dot) * (0.23 + 0.77 * max(sun_dot, 0.0));
         }
-        let tau = generated_optical_depth(vec2f(lat_ortho, lon_ortho));
-        color = apply_generated_clouds(color, tau, light);
+        color = draw_atmosphere(color, vec2f(lat_ortho, lon_ortho), light);
     }
 
     if ring_in_front { color = mix(color, ring_color, ring_alpha); }
@@ -3432,8 +3440,7 @@ fn sample_map_relative(image: texture_2d<f32>, coordinates: vec4f, delta: vec2f)
         color = color * (1.0 - detail.a) + detail;
     }
     if u.origin.w > 0.5 {
-        let tau = generated_optical_depth(radians(ll));
-        color = vec4f(apply_generated_clouds(color.rgb, tau, 1.0), color.a);
+        color = vec4f(draw_atmosphere(color.rgb, radians(ll), 1.0), color.a);
     }
     return color;
 }

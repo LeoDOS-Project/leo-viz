@@ -44,7 +44,7 @@ impl AtmosphereGpu {
             size: wgpu::Extent3d {
                 width: WIDTH as u32 * 4,
                 height: HEIGHT as u32 * 4,
-                depth_or_array_layers: 3,
+                depth_or_array_layers: 4,
             },
             mip_level_count: 1,
             sample_count: 1,

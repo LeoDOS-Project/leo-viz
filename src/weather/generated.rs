@@ -108,7 +108,7 @@ impl Scenario {
 
     // Follow air forward from the earlier frame and back from the later
     // frame. This is also evaluated on a 768 x 384 grid by atmosphere.wgsl.
-    pub(super) fn air(&self, lon: f32, lat: f32) -> Column {
+    pub(crate) fn air(&self, lon: f32, lat: f32) -> Column {
         let [x, y] = Self::grid_position(lon, lat);
         let t = self.fraction;
         let [u, v] = self.velocity_at(x, y);
@@ -129,6 +129,10 @@ impl Scenario {
             mix(a[5], b[5]) * scale,
             mix(a[6], b[6]),
             mix(a[7], b[7]),
+            mix(a[8], b[8]),
+            mix(a[9], b[9]),
+            mix(a[10], b[10]),
+            mix(a[11], b[11]),
         ]
     }
 
@@ -178,7 +182,7 @@ impl Scenario {
         let cell = n(a, b, 210.);
         let wx = n(a, b, 16.);
         let wy = n(a, b, 26.);
-        let [_, _, _, water, low, high, broken, convective] = self.air(
+        let [_, _, _, water, low, high, broken, convective, ..] = self.air(
             lon + 0.021 * wx + 0.009 * billow,
             lat + r * (0.019 * wy + 0.006 * cell),
         );
@@ -306,7 +310,7 @@ mod tests {
 
     #[test]
     fn pressure_tracks_cannot_rotate_clouds_in_still_air() {
-        let field = std::sync::Arc::new(vec![[0.; 8]; atmosphere::CELLS]);
+        let field = std::sync::Arc::new(vec![Column::default(); atmosphere::CELLS]);
         let s = Scenario::from_fields(900., [field.clone(), field]);
         assert!(!s.lows.is_empty());
         assert!(s.lows.iter().all(|l| l.spin == 0.));
@@ -314,7 +318,9 @@ mod tests {
 
     #[test]
     fn procedural_detail_cannot_create_water_in_a_dry_column() {
-        let field = std::sync::Arc::new(vec![[5., -2., 0., 0., 0., 0., 0., 0.]; atmosphere::CELLS]);
+        let mut dry = Column::default();
+        dry[..2].copy_from_slice(&[5., -2.]);
+        let field = std::sync::Arc::new(vec![dry; atmosphere::CELLS]);
         let s = Scenario::from_fields(900., [field.clone(), field]);
         for lat in (-85..85).step_by(5) {
             for lon in (-180..180).step_by(5) {
@@ -325,11 +331,13 @@ mod tests {
 
     #[test]
     fn wet_to_dry_transition_preserves_layers_and_tapers_to_zero() {
-        let mut columns = vec![[0.; 8]; atmosphere::CELLS];
+        let mut columns = vec![Column::default(); atmosphere::CELLS];
         // Last two columns at the dateline are wet, with a quarter of
         // their water in low cloud. The cells to the east are dry.
+        let mut wet = Column::default();
+        wet[3..6].copy_from_slice(&[0.5, 0.125, 0.375]);
         for row in columns.chunks_exact_mut(WIDTH) {
-            row[WIDTH - 2..].fill([0., 0., 0., 0.5, 0.125, 0.375, 0., 0.]);
+            row[WIDTH - 2..].fill(wet);
         }
         let field = std::sync::Arc::new(columns);
         let s = Scenario::from_fields(900., [field.clone(), field]);
@@ -348,10 +356,9 @@ mod tests {
     #[test]
     fn unstable_low_cloud_breaks_into_more_gaps_at_equal_water_path() {
         let gaps = |broken| {
-            let field = std::sync::Arc::new(vec![
-                [0., 0., 0., 0.5, 0.5, 0., broken, 0.];
-                atmosphere::CELLS
-            ]);
+            let mut wet = Column::default();
+            wet[3..7].copy_from_slice(&[0.5, 0.5, 0., broken]);
+            let field = std::sync::Arc::new(vec![wet; atmosphere::CELLS]);
             let s = Scenario::from_fields(7200., [field.clone(), field]);
             (0..720)
                 .filter(|i| s.optical_depth(*i as f64 / 2. - 180., -10.) < 0.3)

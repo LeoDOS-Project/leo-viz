@@ -1,7 +1,7 @@
 //! Illustrative tracers follow the column transport velocity.
 
 use super::generated::Scenario;
-use crate::{globe_overlay, map_places::Scene, projection};
+use crate::{globe_overlay, map_places::Scene};
 use eframe::egui::{self, Color32, Mesh, Pos2, Shape};
 use egui_plot::{PlotBounds, PlotGeometry, PlotItem, PlotItemBase, PlotPoint, PlotTransform};
 use nalgebra::Vector3;
@@ -9,6 +9,7 @@ use std::ops::RangeInclusive;
 
 const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653;
 const SEGMENTS: usize = 3;
+const STREAK_LENGTH: f32 = 9.0; // logical screen points
 const STREAK_ALPHA: [u8; SEGMENTS + 1] = [8, 60, 115, 193];
 const TRACER_RADIANS_PER_SECOND: f64 = 0.079;
 
@@ -173,20 +174,18 @@ impl PlotItem for Overlay {
             .unwrap_or_default();
         let travel = tracers.travel(ui.input(|input| input.time), self.clock.playing);
         let screen = |x, y| transform.position_from_point(&PlotPoint::new(x, y));
-        let scale = match &self.scene {
-            Scene::Globe { radius, .. } => {
-                let diameter = f64::from(screen(*radius, 0.0).x - screen(-radius, 0.0).x);
-                (800.0 / diameter.abs()).clamp(0.001, 1.4)
-            }
+        let pixels_per_unit = transform.dpos_dvalue_x().abs();
+        let travel_scale = match &self.scene {
+            Scene::Globe { radius, .. } => 400.0 / (pixels_per_unit * radius),
             Scene::Map(kind) => {
                 let (west, east) = kind.instance().x_range();
-                let width = f64::from(screen(east, 0.0).x - screen(west, 0.0).x);
-                (2_400.0 / width.abs()).clamp(0.001, 1.4)
+                2400.0 / (pixels_per_unit * (east - west))
             }
-        };
+        }
+        .min(1.4);
         let count = ((clip.width() * clip.height() / 105.0) as usize).clamp(4_200, 8_500);
         tracers.populate(count);
-        tracers.redistribute(count, travel * scale);
+        tracers.redistribute(count, travel * travel_scale);
         let mut mesh = Mesh::default();
         let colors =
             STREAK_ALPHA.map(|alpha| Color32::from_rgba_unmultiplied(161, 231, 211, alpha));
@@ -197,56 +196,80 @@ impl PlotItem for Overlay {
                 continue;
             }
             let direction = tangent / speed;
-            let streak_scale = if matches!(&self.scene, Scene::Map(_)) {
+            let motion_scale = if matches!(&self.scene, Scene::Map(_)) {
                 // Longitude stretches out near the poles in rectangular maps.
-                scale * (point.x.hypot(point.z) / 0.24).min(1.0)
+                travel_scale * (point.x.hypot(point.z) / 0.24).min(1.0)
             } else {
-                scale
+                travel_scale
             };
             // Continue from the preceding rendered position. Near calm air,
             // taper the travel to avoid jumping when the direction reverses.
-            let angle = travel * streak_scale * (speed / 2.0).min(1.0);
-            let positions: [Vector3<f64>; SEGMENTS + 1] = std::array::from_fn(|segment| {
-                let trail = (SEGMENTS - segment) as f64 / SEGMENTS as f64;
-                along_surface(*point, direction, angle - trail * streak_scale * 0.023)
-            });
-            *point = positions[SEGMENTS];
-            let mut draw = |a: egui::Pos2, b: egui::Pos2, segment: usize| {
-                if clip.intersects(egui::Rect::from_two_pos(a, b)) {
-                    add_streak_segment(&mut mesh, a, b, [colors[segment], colors[segment + 1]]);
-                }
-            };
-            match &self.scene {
+            let angle = travel * motion_scale * (speed / 2.0).min(1.0);
+            let current = along_surface(*point, direction, angle);
+            let tangent = direction * angle.cos() - *point * angle.sin();
+            *point = current;
+            // Only project the heading. A fixed angular length would vary with
+            // zoom, map distortion and foreshortening near the globe's limb.
+            let (head, dx, dy) = match &self.scene {
                 Scene::Globe {
                     rotation,
                     radius,
                     polar_scale,
                 } => {
-                    let projected = positions.map(|point| {
-                        globe_overlay::project_surface(point, rotation, *radius, *polar_scale)
-                    });
-                    for (segment, points) in projected.windows(2).enumerate() {
-                        if let Some((a, b)) = globe_overlay::front_segment(points[0], points[1]) {
-                            draw(screen(a.x, a.y), screen(b.x, b.y), segment);
-                        }
+                    let project =
+                        |p| globe_overlay::project_surface(p, rotation, *radius, *polar_scale);
+                    let (p, front) = project(current);
+                    if front <= 0.0 {
+                        continue;
                     }
+                    let (v, _) = project(tangent);
+                    (screen(p.x, p.y), v.x, v.y)
                 }
                 Scene::Map(kind) => {
-                    let degrees = positions.map(|p| {
-                        [
-                            (-p.z).atan2(p.x).to_degrees(),
+                    let proj = kind.instance();
+                    let project = |p: Vector3<f64>| {
+                        proj.project(
                             p.y.clamp(-1.0, 1.0).asin().to_degrees(),
-                        ]
-                    });
-                    for (segment, points) in degrees.windows(2).enumerate() {
-                        for path in projection::project_path(kind.instance(), points) {
-                            for edge in path.windows(2) {
-                                let [a, b] = [edge[0], edge[1]].map(|[x, y]| screen(x, y));
-                                draw(a, b, segment);
-                            }
-                        }
+                            (-p.z).atan2(p.x).to_degrees(),
+                        )
+                    };
+                    let Some((x, y)) = project(current) else {
+                        continue;
+                    };
+                    let Some((x0, y0)) = project(along_surface(current, tangent, -1e-5)) else {
+                        continue;
+                    };
+                    // Ignore discontinuities at projection cuts.
+                    let (west, east) = proj.x_range();
+                    if (x - x0).hypot(y - y0) > (east - west) * 0.05 {
+                        continue;
                     }
+                    (screen(x, y), x - x0, y - y0)
                 }
+            };
+            let heading = egui::vec2(
+                (dx * transform.dpos_dvalue_x()) as f32,
+                (dy * transform.dpos_dvalue_y()) as f32,
+            );
+            if !clip.expand(STREAK_LENGTH).contains(head)
+                || !heading.is_finite()
+                || heading.length_sq() == 0.0
+            {
+                continue;
+            }
+            let tail = head - heading.normalized() * STREAK_LENGTH;
+            if self.scene.inverse(transform, tail).is_none() {
+                continue;
+            }
+            let step = (head - tail) / SEGMENTS as f32;
+            for segment in 0..SEGMENTS {
+                let a = tail + step * segment as f32;
+                add_streak_segment(
+                    &mut mesh,
+                    a,
+                    a + step,
+                    [colors[segment], colors[segment + 1]],
+                );
             }
         }
         ui.ctx()
@@ -330,13 +353,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let strokes = |scene, bounds, seconds| {
+                let now = Scenario::new(0.);
+                let later = Scenario::new(3600.);
+                let strokes = |scene, bounds, scenario: &Scenario| {
                     let mut shapes = Vec::new();
                     let transform = PlotTransform::new(frame, bounds, [false; 2]);
                     Overlay::new(
                         scene,
                         Clock {
-                            scenario: Scenario::new(seconds),
+                            scenario: scenario.clone(),
                             playing: false,
                         },
                     )
@@ -348,6 +373,10 @@ mod tests {
                         .vertices
                         .chunks_exact(6)
                         .all(|vertices| STREAK_ALPHA[1..].contains(&vertices[4].color.a())));
+                    for trail in mesh.vertices.chunks_exact(6 * SEGMENTS) {
+                        let length = trail[1].pos.distance(trail[6 * SEGMENTS - 2].pos);
+                        assert!((length - STREAK_LENGTH).abs() < 0.001, "{length}");
+                    }
                     mesh.vertices
                         .chunks_exact(6)
                         .map(|quad| [quad[1].pos, quad[4].pos])
@@ -355,19 +384,24 @@ mod tests {
                 };
                 let scene = Scene::Map(ProjectionKind::Equirectangular);
                 let bounds = PlotBounds::from_min_max([-180.0, -90.0], [180.0, 90.0]);
-                let first = strokes(scene.clone(), bounds, 0.0);
+                let first = strokes(scene.clone(), bounds, &now);
+                let zoom = PlotBounds::from_min_max([-20., -10.], [20., 10.]);
+                assert!(!strokes(scene.clone(), zoom, &now).is_empty());
                 assert!(first.len() > 8_000);
                 assert!(first.iter().all(|[a, b]| (a.x - b.x).abs() < 60.0));
-                assert_ne!(first, strokes(scene, bounds, 3_600.0));
+                assert_ne!(first, strokes(scene, bounds, &later));
 
+                let scene = Scene::Globe {
+                    rotation: Matrix3::identity(),
+                    radius: 1.0,
+                    polar_scale: 1.0,
+                };
+                let zoom = PlotBounds::from_min_max([-0.2, -0.1], [0.2, 0.1]);
+                assert!(!strokes(scene.clone(), zoom, &now).is_empty());
                 let globe = strokes(
-                    Scene::Globe {
-                        rotation: Matrix3::identity(),
-                        radius: 1.0,
-                        polar_scale: 1.0,
-                    },
+                    scene,
                     PlotBounds::from_min_max([-2.0, -1.0], [2.0, 1.0]),
-                    0.0,
+                    &now,
                 );
                 assert!(!globe.is_empty() && globe.len() < first.len());
                 assert!(globe

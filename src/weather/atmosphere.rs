@@ -627,14 +627,15 @@ impl Run {
     }
 }
 
-// Two vec4s per grid point for interpolation and GPU upload.
+// Three vec4s per grid point for interpolation and GPU upload.
 // East and north velocity (m/s), height perturbation (m), liquid-equivalent optical water path
 // (kg/m²), low and high water paths, low cloud breakup and convective weight.
+// The last vector stores temperature (°C) and relative humidity (%) at 950 and 550 hPa.
 // Each of the eight layers represents 100 hPa. For interpolation we store
 // the fourth root of liquid-equivalent optical water path and weight layer fractions by that
 // same root. This tapers the bank smoothly where it meets a dry cell,
 // without changing the mass in the solver. Decode in air and generated_clouds.wgsl.
-pub type Column = [f32; 8];
+pub type Column = [f32; 12];
 pub type Field = Arc<Vec<Column>>;
 
 fn column(cells: &[Cell], i: usize, r: Row) -> Column {
@@ -642,11 +643,13 @@ fn column(cells: &[Cell], i: usize, r: Row) -> Column {
     let [du, dv] = c.shear;
     let mut moment = 0.;
     let mut deficit = 1.0_f32;
+    let mut humidity = [0.; N];
     let mut water = 0.;
     let mut low = 0.;
     let mut high = 0.;
     for (j, (layer, pressure)) in c.layers.iter().zip(PRESSURE).enumerate() {
-        deficit = deficit.min(1. - layer.vapour / saturation(layer.temperature, pressure));
+        humidity[j] = layer.vapour / saturation(layer.temperature, pressure);
+        deficit = deficit.min(1. - humidity[j]);
         let mass = layer.optical_water() * 10000. / GRAVITY;
         if j < 2 {
             low += mass;
@@ -676,6 +679,10 @@ fn column(cells: &[Cell], i: usize, r: Row) -> Column {
         high * layer_weight,
         (instability * 1.15 + 2.6 * deficit.max(0.) - 0.12 - 0.20 * front).clamp(0., 1.),
         (instability * 1.55 - front * 1.35).clamp(0., 1.),
+        bottom.temperature,
+        100. * humidity[0].clamp(0., 1.),
+        c.layers[4].temperature,
+        100. * humidity[4].clamp(0., 1.),
     ]
 }
 
