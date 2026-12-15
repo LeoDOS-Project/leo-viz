@@ -7,9 +7,9 @@ use super::{
 use egui_wgpu::wgpu;
 use std::sync::Arc;
 
-// One grid vector, then two vectors per pressure centre. Matches Parameters
+// Grid and display vectors, then two vectors per pressure centre. Matches Parameters
 // in atmosphere.wgsl. Circulation is computed once per grid point.
-type Parameters = [[f32; 4]; 1 + 4 * LOWS_PER_HEMISPHERE];
+type Parameters = [[f32; 4]; 2 + 4 * LOWS_PER_HEMISPHERE];
 
 pub(crate) struct AtmosphereGpu {
     frames: wgpu::Buffer,
@@ -17,7 +17,7 @@ pub(crate) struct AtmosphereGpu {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     pub view: wgpu::TextureView,
-    uploaded: Option<([Field; 2], f32)>,
+    uploaded: Option<([Field; 2], f32, usize)>,
 }
 impl AtmosphereGpu {
     pub fn new(device: &wgpu::Device) -> Self {
@@ -99,11 +99,12 @@ impl AtmosphereGpu {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         scenario: &Scenario,
+        diagnostic_layer: usize,
     ) {
         let different = self
             .uploaded
             .as_ref()
-            .is_none_or(|(fields, _)| !Arc::ptr_eq(&fields[0], &scenario.fields[0]));
+            .is_none_or(|(fields, ..)| !Arc::ptr_eq(&fields[0], &scenario.fields[0]));
         if different {
             for (i, f) in scenario.fields.iter().enumerate() {
                 queue.write_buffer(
@@ -112,18 +113,23 @@ impl AtmosphereGpu {
                     bytemuck::cast_slice(f.as_slice()),
                 );
             }
-        } else if self.uploaded.as_ref().unwrap().1 == scenario.fraction {
+        } else if self
+            .uploaded
+            .as_ref()
+            .is_some_and(|(_, t, layer)| *t == scenario.fraction && *layer == diagnostic_layer)
+        {
             return;
         }
         let dt = STEP as f32 * HEIGHT as f32 / std::f32::consts::PI / RADIUS;
-        let mut params: Parameters = [[0.; 4]; 1 + 4 * LOWS_PER_HEMISPHERE];
+        let mut params: Parameters = [[0.; 4]; 2 + 4 * LOWS_PER_HEMISPHERE];
         params[0] = [
             WIDTH as f32,
             scenario.fraction,
             dt,
             scenario.lows.len() as f32,
         ];
-        for (pair, low) in params[1..].chunks_exact_mut(2).zip(&scenario.lows) {
+        params[1][0] = diagnostic_layer as f32;
+        for (pair, low) in params[2..].chunks_exact_mut(2).zip(&scenario.lows) {
             pair[0] = [low.axis.x, low.axis.y, low.axis.z, low.scale];
             pair[1][0] = low.spin;
         }
@@ -132,6 +138,6 @@ impl AtmosphereGpu {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pass.dispatch_workgroups(WIDTH as u32 / 2, HEIGHT as u32 / 2, 1);
-        self.uploaded = Some((scenario.fields.clone(), scenario.fraction));
+        self.uploaded = Some((scenario.fields.clone(), scenario.fraction, diagnostic_layer));
     }
 }

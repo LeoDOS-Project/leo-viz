@@ -4260,15 +4260,23 @@ impl ViewerState {
         let show_sun = settings.show_sun;
         let on_earth = render_planet && celestial_body == CelestialBody::Earth;
         let weather_time = crate::weather::clock_seconds(self.start_timestamp, time);
-        let wind_time = if on_earth && settings.show_wind {
-            self.weather.scenario(ui.ctx(), weather_time).map(|scenario| crate::weather::wind::Clock {
-                scenario,
-                playing: settings.animate,
-            })
+        let active_earth = on_earth && tab_idx == self.active_tab_idx;
+        let probe_enabled = active_earth && settings.heatmap.enabled() && self.render_state.is_some();
+        let air = if (on_earth && settings.show_wind) || probe_enabled {
+            self.weather.scenario(ui.ctx(), weather_time)
         } else {
             None
         };
-        let active_earth = on_earth && tab_idx == self.active_tab_idx;
+        let wind_time = air.as_ref().filter(|_| settings.show_wind).map(|scenario| {
+            crate::weather::wind::Clock {
+                scenario: scenario.clone(),
+                playing: settings.animate,
+            }
+        });
+        let probe = air.filter(|_| probe_enabled).map(|scenario| crate::weather::heatmap::Probe {
+            heatmap: settings.heatmap,
+            scenario,
+        });
         let show_atmosphere = active_earth
             && (settings.show_simulated_clouds || settings.heatmap.enabled());
         let show_clouds = settings.show_clouds && !show_atmosphere;
@@ -4704,6 +4712,7 @@ impl ViewerState {
                                 map_places,
                                 map_requests,
                                 wind_time,
+                                probe,
                                 geo_borders: {
                                     #[cfg(not(target_arch = "wasm32"))]
                                     {
@@ -4914,6 +4923,7 @@ impl ViewerState {
                             map_places,
                             map_requests,
                             wind_time,
+                            probe,
                         );
                         if !job_pick.is_empty() {
                             self.aoi_generator.jobs.pick(job_pick);

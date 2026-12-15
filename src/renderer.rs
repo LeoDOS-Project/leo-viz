@@ -1285,12 +1285,16 @@ impl GpuResources {
         encoder: &mut wgpu::CommandEncoder,
     ) -> Option<GeneratedCloudUniforms> {
         let scenario = self.generated_clouds.as_ref()?;
-        self.atmosphere.prepare(queue, encoder, scenario);
-        let (min, max, _) = self.heatmap.range();
+        self.atmosphere.prepare(queue, encoder, scenario, self.heatmap.diagnostic_layer());
+        let (ticks, _) = self.heatmap.scale();
+        let colors = self.heatmap.colors();
         Some(GeneratedCloudUniforms {
             detail: scenario.detail,
-            overlay: [self.heatmap.channel() as f32, min, max, u8::from(self.draw_clouds) as f32],
-            colors: self.heatmap.colors().map(|[r, g, b]| [r, g, b, 255].map(|v| f32::from(v) / 255.0)),
+            overlay: [self.heatmap.channel() as f32, 0., 0., u8::from(self.draw_clouds) as f32],
+            colors: std::array::from_fn(|i| {
+                let [r, g, b] = colors[i].map(|v| f32::from(v) / 255.);
+                [r, g, b, ticks[i]]
+            }),
         })
     }
 

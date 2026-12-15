@@ -623,13 +623,31 @@ a length of nine screen points as you zoom. They move at an illustrative
 speed and stop when the Clock pauses. A small number move from crowded
 areas into gaps during playback.
 
-**Atmosphere → Heatmap** colors the globe or flat map by temperature (°C),
-relative humidity (%) or wind speed (m/s). The legend shows the active
-scale. Temperature and humidity sample the 950 or 550 hPa model level.
+**Atmosphere → Heatmap** colors the globe or flat map. Hover over the
+surface to read the simulated value, including values above the legend
+maximum. The tick labels show the values at the color stops. Heatmaps
+start off and work independently of cloud cover and wind streaks.
+
+Temperature and relative humidity sample the 950 or 550 hPa model level.
 The lower level can fall below high terrain. Wind speed uses the same
-horizontal transport velocity as the streaks. Heatmaps start off and
-work independently of cloud cover and wind streaks. They interpolate
-the 192 × 96 simulation grid and add no local detail at closer zooms.
+horizontal transport velocity as the streaks.
+
+**Precipitation** combines rain and snow reaching the surface. Choose
+**Rain** or **Snow** to isolate one. Rates are half-hour averages in mm/h
+of liquid water equivalent, interpolated between model steps. Snow depth
+on the ground depends on additional factors such as snow density. The
+cloud overlay is faint in these views so it leaves precipitation visible.
+
+**Vapour transport** shows how much water vapour the wind carries through
+a vertical plane per metre of width each second. LeoViz sums the horizontal
+moisture flux vectors across all eight pressure layers before taking the
+magnitude. The map can reveal long corridors of moisture feeding storms.
+
+**Cloud optical depth** uses the cloud field behind the satellite visibility
+estimate. Larger values mean less direct light passes through. This mode
+replaces the white cloud overlay while preserving the cloud cover setting.
+Only optical depth includes fine procedural cloud detail. The other fields
+interpolate the 192 × 96 simulation grid, so individual showers are unresolved.
 
 Every five simulated minutes, **Coverage** counts how many of 4,050 equal-area
 samples have a visible optical depth of at least 0.3. This threshold is a

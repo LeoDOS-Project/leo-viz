@@ -1377,6 +1377,7 @@ pub struct Draw3dInput<'a> {
     pub map_places: crate::map_places::Settings,
     pub map_requests: bool,
     pub wind_time: Option<crate::weather::wind::Clock>,
+    pub probe: Option<crate::weather::heatmap::Probe>,
     pub geo_borders: &'a [Vec<(f64, f64)>],
     pub geo_cities: &'a [CityLabel],
     pub conjunction_lines: &'a [(ConjunctionInfo, f64)],
@@ -1445,6 +1446,7 @@ pub fn draw_3d_view(
         map_places,
         map_requests,
         wind_time,
+        probe,
         geo_borders,
         geo_cities,
         conjunction_lines,
@@ -5753,37 +5755,12 @@ pub fn draw_3d_view(
         let py = plot_pos.y;
         let r_sq = planet_radius * planet_radius;
         if !hovering_isl && px * px + py * py <= r_sq {
-            let pz = (r_sq - px * px - py * py).sqrt();
-            let surface_rot = if earth_fixed_camera {
-                rotation
-            } else {
-                rotation * *body_rotation
+            let scene = crate::map_places::Scene::Globe {
+                rotation: if earth_fixed_camera { rotation } else { rotation * *body_rotation },
+                radius: planet_radius,
+                polar_scale: 1.0 - flattening,
             };
-            let inv = surface_rot.transpose();
-            let orig = inv * Vector3::new(px, py, pz);
-            let lat = (orig.y / planet_radius).asin().to_degrees();
-            let lon = -(orig.z.atan2(orig.x)).to_degrees();
-            let text = format!("{:.1}° {:.1}°", lat, lon);
-            let font = egui::FontId::proportional(12.0);
-            let text_pos = hover_pos + egui::Vec2::new(15.0, -15.0);
-            let galley = ui
-                .painter()
-                .layout_no_wrap(text, font, egui::Color32::WHITE);
-            let rect = egui::Rect::from_min_size(
-                text_pos - egui::Vec2::new(0.0, galley.size().y),
-                galley.size(),
-            )
-            .expand(3.0);
-            ui.painter().rect_filled(
-                rect,
-                3.0,
-                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 180),
-            );
-            ui.painter().galley(
-                text_pos - egui::Vec2::new(0.0, galley.size().y),
-                galley,
-                egui::Color32::WHITE,
-            );
+            surface_tooltip(ui, &response.transform, hover_pos, scene, probe.as_ref());
         } else if !hovering_satellite && !hovering_isl {
             let dist = (px * px + py * py).sqrt();
             let alt_km = (dist - planet_radius) / planet_radius * 6371.0;
@@ -6265,6 +6242,35 @@ pub fn draw_3d_view(
     (rotation, zoom)
 }
 
+fn surface_tooltip(
+    ui: &egui::Ui,
+    transform: &egui_plot::PlotTransform,
+    pointer: egui::Pos2,
+    scene: crate::map_places::Scene,
+    probe: Option<&crate::weather::heatmap::Probe>,
+) {
+    let Some([lon, lat]) = scene.inverse(transform, pointer) else { return };
+    let mut text = format!("{lat:.1}° {lon:.1}°");
+    if let Some(probe) = probe {
+        text.push_str(" · ");
+        text.push_str(&probe.reading(lon, lat));
+    }
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(12.), egui::Color32::WHITE);
+    let size = galley.size();
+    let frame = transform.frame().shrink(4.);
+    let mut pos = pointer + egui::vec2(15., -15. - size.y);
+    if pos.x + size.x > frame.right() {
+        pos.x = (pointer.x - 15. - size.x).max(frame.left());
+    }
+    if pos.y < frame.top() {
+        pos.y = pointer.y + 15.;
+    }
+    let rect = egui::Rect::from_min_size(pos, size).expand(3.);
+    painter.rect_filled(rect, 3., egui::Color32::from_black_alpha(180));
+    painter.galley(pos, galley, egui::Color32::WHITE);
+}
+
 fn project_segments(
     proj: &dyn crate::projection::Projection,
     points: &[(f64, f64)],
@@ -6339,6 +6345,7 @@ pub fn draw_map_view(
     map_places: crate::map_places::Settings,
     map_requests: bool,
     wind_time: Option<crate::weather::wind::Clock>,
+    probe: Option<crate::weather::heatmap::Probe>,
 ) -> [f64; 4] {
     let (xmin, xmax) = proj.x_range();
     let (ymin, ymax) = proj.y_range();
@@ -6361,7 +6368,6 @@ pub fn draw_map_view(
         .show_y(!use_gpu)
         .show_background(!use_gpu);
 
-    let mut crosshair_tooltip: Option<(egui::Pos2, f64, f64)> = None;
     let response = plot.show(ui, |plot_ui| {
         if let Some([xmin, xmax, ymin, ymax]) = requested_bounds {
             plot_ui.set_plot_bounds(egui_plot::PlotBounds::from_min_max(
@@ -6519,9 +6525,6 @@ pub fn draw_map_view(
                                 .color(cursor_color)
                                 .width(0.5_f32),
                         );
-                    }
-                    if let Some(screen_pos) = plot_ui.response().hover_pos() {
-                        crosshair_tooltip = Some((screen_pos, lat, lon));
                     }
                 }
             }
@@ -6861,28 +6864,11 @@ pub fn draw_map_view(
     if let Some(place) = search_highlight {
         place.paint_map(ui.painter(), &response.transform, proj);
     }
-    if let Some((screen_pos, lat, lon)) = crosshair_tooltip {
-        let text = format!("{:.1}° {:.1}°", lat, lon);
-        let font = egui::FontId::proportional(12.0);
-        let text_pos = screen_pos + egui::Vec2::new(15.0, -15.0);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(text, font, egui::Color32::WHITE);
-        let rect = egui::Rect::from_min_size(
-            text_pos - egui::Vec2::new(0.0, galley.size().y),
-            galley.size(),
-        )
-        .expand(3.0);
-        ui.painter().rect_filled(
-            rect,
-            3.0,
-            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 180),
-        );
-        ui.painter().galley(
-            text_pos - egui::Vec2::new(0.0, galley.size().y),
-            galley,
-            egui::Color32::WHITE,
-        );
+    if show_crosshairs || probe.is_some() {
+        if let Some(pos) = response.response.hover_pos() {
+            let scene = crate::map_places::Scene::Map(projection_kind);
+            surface_tooltip(ui, &response.transform, pos, scene, probe.as_ref());
+        }
     }
     bounds
 }
@@ -6955,6 +6941,7 @@ mod map_camera_tests {
                     None,
                     crate::map_places::Settings::disabled(),
                     false,
+                    None,
                     None,
                 );
                 let transform = egui_plot::PlotMemory::load(ctx, plot_id)

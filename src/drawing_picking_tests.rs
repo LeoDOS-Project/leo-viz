@@ -132,6 +132,7 @@ fn frame(
                     map_places: crate::map_places::Settings::disabled(),
                     map_requests: false,
                     wind_time: None,
+                    probe: None,
                     search_highlight: None,
                     selected_aoi: None,
                     observation_sampler: sampler,

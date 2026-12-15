@@ -137,18 +137,33 @@ fn draw_atmosphere(terrain: vec3f, lat_lon: vec2f, light: f32) -> vec3f {
     if channel > 0u {
         let uv = vec2f(0.5+lat_lon.y/6.283185307, 0.5-lat_lon.x/3.141592654);
         var value: f32;
-        if channel == 5u {
-            value = length(textureSampleLevel(t_weather, samp_r, uv, 0, 0.0).xy);
-        } else {
-            value = textureSampleLevel(t_weather, samp_r, uv, 3, 0.0)[channel-1u];
+        switch channel {
+            case 5u: { value = length(textureSampleLevel(t_weather, samp_r, uv, 0, 0.0).xy); }
+            case 6u, 7u, 8u, 9u: {
+                let water = textureSampleLevel(t_weather, samp_r, uv, 3, 0.0);
+                if channel == 6u { value = water.x + water.y; }
+                if channel == 7u { value = water.x; }
+                if channel == 8u { value = water.y; }
+                if channel == 9u { value = length(water.zw); }
+            }
+            case 10u: { value = generated_optical_depth(lat_lon); }
+            default: { value = textureSampleLevel(t_weather, samp_r, uv, 3, 0.0)[channel-1u]; }
         }
-        let t = 4.0 * clamp((value-settings.y)/(settings.z-settings.y),0.0,1.0);
-        let i = min(u32(t), 3u);
-        let ramp = mix(u.generated_clouds.colors[i], u.generated_clouds.colors[i+1u], t-f32(i));
-        color = mix(terrain, ramp.rgb, 0.82);
+        // Each stop pairs an RGB colour with the corresponding legend value.
+        let stops = u.generated_clouds.colors;
+        var i = 0u;
+        while i < 3u && value > stops[i+1u].w { i += 1u; }
+        let a = stops[i];
+        let b = stops[i+1u];
+        let ramp = mix(a.rgb, b.rgb, clamp((value-a.w)/(b.w-a.w), 0.0, 1.0));
+        color = mix(terrain, ramp, 0.82);
     }
-    if settings.w > 0.5 {
-        color = apply_generated_clouds(color, generated_optical_depth(lat_lon), light);
+    // A white layer over the optical-depth colours would hide the measurement.
+    if settings.w > 0.5 && channel != 10u {
+        let cloudy = apply_generated_clouds(color, generated_optical_depth(lat_lon), light);
+        // Keep precipitation visible even under the densest storm clouds.
+        let precipitation = channel >= 6u && channel <= 8u;
+        color = select(cloudy, mix(color, cloudy, 0.2), precipitation);
     }
     return color;
 }

@@ -90,12 +90,17 @@ fn gpu_atmosphere_heatmaps_match_the_clock_and_legend() {
         (Mode::Temperature, true, "temperature-high"),
         (Mode::Humidity, false, "humidity"),
         (Mode::Humidity, true, "humidity-high"),
+        (Mode::OpticalDepth, false, "optical-depth"),
+        (Mode::Precipitation, false, "precipitation"),
+        (Mode::Rain, false, "rain"),
+        (Mode::Snow, false, "snow"),
+        (Mode::VapourTransport, false, "vapour"),
         (Mode::Wind, false, "wind"),
     ] {
         let heatmap = Heatmap { mode, upper };
         harness.resources.get_mut::<GpuResources>().unwrap().heatmap = heatmap;
         let pixels = harness.render(std::slice::from_ref(&map), &[0]);
-        let (min, max, _) = heatmap.range();
+        let (ticks, _) = heatmap.scale();
         let colors = heatmap.colors();
         let mut errors = Vec::new();
         for x in (4..SIZE).step_by(27) {
@@ -107,11 +112,15 @@ fn gpu_atmosphere_heatmaps_match_the_clock_and_legend() {
                     Mode::Temperature => air[if upper { 10 } else { 8 }],
                     Mode::Humidity => air[if upper { 11 } else { 9 }],
                     Mode::Wind => air[0].hypot(air[1]),
+                    Mode::Precipitation => air[12] + air[13],
+                    Mode::Rain => air[12],
+                    Mode::Snow => air[13],
+                    Mode::VapourTransport => air[14].hypot(air[15]),
+                    Mode::OpticalDepth => scenario.optical_depth(lon.into(), lat.into()),
                     Mode::Off => unreachable!(),
                 };
-                let t = 4. * ((value - min) / (max - min)).clamp(0., 1.);
-                let i = (t as usize).min(3);
-                let f = t - i as f32;
+                let i = ticks[1..].partition_point(|&v| v < value).min(3);
+                let f = ((value - ticks[i]) / (ticks[i + 1] - ticks[i])).clamp(0., 1.);
                 for (j, actual) in pixel(&pixels, x, y)[..3].iter().enumerate() {
                     let expected =
                         0.82 * (colors[i][j] as f32 * (1. - f) + colors[i + 1][j] as f32 * f);
@@ -120,9 +129,26 @@ fn gpu_atmosphere_heatmaps_match_the_clock_and_legend() {
             }
         }
         let mean = errors.iter().sum::<f32>() / errors.len() as f32;
-        assert!(mean < 2., "{name} mean error {mean}");
+        // The procedural cloud field also samples displaced moisture on the GPU.
+        let tolerance = if mode == Mode::OpticalDepth { 5. } else { 2. };
+        assert!(mean < tolerance, "{name} mean error {mean}");
         let pixels = harness.render(std::slice::from_ref(&globe), &[0]);
         assert!(pixels != last);
+        if matches!(mode, Mode::OpticalDepth | Mode::Precipitation) {
+            harness.resources.get_mut::<GpuResources>().unwrap().draw_clouds = true;
+            let with_clouds = harness.render(std::slice::from_ref(&globe), &[0]);
+            if mode == Mode::OpticalDepth {
+                assert!(pixels == with_clouds);
+            } else {
+                assert!(pixels != with_clouds);
+                assert!(pixels.iter().zip(&with_clouds).all(|(a, b)| a.abs_diff(*b) <= 52));
+                if let Ok(dir) = std::env::var("LEO_VIZ_WEATHER_PREVIEW") {
+                    let path = std::path::Path::new(&dir).join("precipitation-clouds.png");
+                    image::save_buffer(path, &with_clouds, SIZE, SIZE, image::ColorType::Rgba8).unwrap();
+                }
+            }
+            harness.resources.get_mut::<GpuResources>().unwrap().draw_clouds = false;
+        }
         if let Ok(dir) = std::env::var("LEO_VIZ_WEATHER_PREVIEW") {
             let path = std::path::Path::new(&dir).join(format!("{name}.png"));
             image::save_buffer(path, &pixels, SIZE, SIZE, image::ColorType::Rgba8).unwrap();

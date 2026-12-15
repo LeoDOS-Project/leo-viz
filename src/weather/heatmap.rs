@@ -8,6 +8,11 @@ pub(crate) enum Mode {
     Temperature,
     Humidity,
     Wind,
+    Precipitation,
+    Rain,
+    Snow,
+    VapourTransport,
+    OpticalDepth,
 }
 
 impl Mode {
@@ -17,6 +22,11 @@ impl Mode {
             Self::Temperature => "Temperature",
             Self::Humidity => "Relative humidity",
             Self::Wind => "Wind speed",
+            Self::Precipitation => "Precipitation",
+            Self::Rain => "Rain",
+            Self::Snow => "Snow",
+            Self::VapourTransport => "Vapour transport",
+            Self::OpticalDepth => "Cloud optical depth",
         }
     }
 }
@@ -27,13 +37,61 @@ pub(crate) struct Heatmap {
     pub upper: bool,
 }
 
+pub(crate) struct Probe {
+    pub heatmap: Heatmap,
+    pub scenario: super::generated::Scenario,
+}
+
+impl Probe {
+    pub fn reading(&self, lon: f64, lat: f64) -> String {
+        let map = self.heatmap;
+        let mode = map.mode;
+        let value = if mode == Mode::OpticalDepth {
+            self.scenario.optical_depth(lon, lat)
+        } else {
+            let air = self
+                .scenario
+                .air(lon.to_radians() as f32, lat.to_radians() as f32);
+            match mode {
+                Mode::Temperature => air[if map.upper { 10 } else { 8 }],
+                Mode::Humidity => air[if map.upper { 11 } else { 9 }],
+                Mode::Wind => air[0].hypot(air[1]),
+                Mode::Precipitation => air[12] + air[13],
+                Mode::Rain => air[12],
+                Mode::Snow => air[13],
+                Mode::VapourTransport => air[14].hypot(air[15]),
+                Mode::Off | Mode::OpticalDepth => unreachable!(),
+            }
+        };
+        let precision = match mode {
+            Mode::VapourTransport => 0,
+            Mode::Temperature | Mode::Humidity | Mode::Wind => 1,
+            _ => 2,
+        };
+        let unit = map.scale().1;
+        let label = mode.label();
+        if unit.is_empty() {
+            format!("{label} {value:.precision$}")
+        } else {
+            format!("{label} {value:.precision$} {unit}")
+        }
+    }
+}
+
 impl Heatmap {
     pub fn enabled(self) -> bool {
         self.mode != Mode::Off
     }
 
-    // Channels 1–4 correspond to the final four values in atmosphere::Column.
-    // Channel 5 uses the same horizontal velocity as the wind streaks.
+    // Only one set of four diagnostics needs to be interpolated at a time.
+    pub fn diagnostic_layer(self) -> usize {
+        match self.mode {
+            Mode::Precipitation | Mode::Rain | Mode::Snow | Mode::VapourTransport => 3,
+            _ => 2,
+        }
+    }
+
+    // Shared with draw_atmosphere in generated_clouds.wgsl.
     pub fn channel(self) -> u32 {
         match self.mode {
             Mode::Off => 0,
@@ -52,16 +110,26 @@ impl Heatmap {
                 }
             }
             Mode::Wind => 5,
+            Mode::Precipitation => 6,
+            Mode::Rain => 7,
+            Mode::Snow => 8,
+            Mode::VapourTransport => 9,
+            Mode::OpticalDepth => 10,
         }
     }
 
-    pub fn range(self) -> (f32, f32, &'static str) {
+    // Values at each colour stop. Nonlinear scales distinguish light rain
+    // and optically thin clouds without clipping most strong events.
+    pub fn scale(self) -> ([f32; 5], &'static str) {
         match self.mode {
-            Mode::Temperature if self.upper => (-60., 20., "°C"),
-            Mode::Temperature => (-40., 40., "°C"),
-            Mode::Humidity => (0., 100., "%"),
-            Mode::Wind => (0., 40., "m/s"),
-            Mode::Off => (0., 1., ""),
+            Mode::Temperature if self.upper => ([-60., -40., -20., 0., 20.], "°C"),
+            Mode::Temperature => ([-40., -20., 0., 20., 40.], "°C"),
+            Mode::Humidity => ([0., 25., 50., 75., 100.], "%"),
+            Mode::Wind => ([0., 10., 20., 30., 40.], "m/s"),
+            Mode::Precipitation | Mode::Rain | Mode::Snow => ([0., 0.05, 0.2, 0.8, 3.], "mm/h"),
+            Mode::VapourTransport => ([0., 150., 300., 500., 800.], "kg/(m·s)"),
+            Mode::OpticalDepth => ([0., 0.3, 1., 5., 25.], ""),
+            Mode::Off => ([0.; 5], ""),
         }
     }
 
@@ -88,6 +156,34 @@ impl Heatmap {
                 [170, 230, 87],
                 [255, 225, 81],
             ],
+            Mode::Precipitation | Mode::Rain => [
+                [9, 22, 47],
+                [34, 111, 200],
+                [16, 211, 172],
+                [255, 222, 90],
+                [255, 66, 83],
+            ],
+            Mode::Snow => [
+                [15, 20, 52],
+                [79, 63, 168],
+                [93, 150, 254],
+                [128, 233, 255],
+                [255, 255, 255],
+            ],
+            Mode::VapourTransport => [
+                [23, 18, 53],
+                [49, 67, 144],
+                [12, 176, 171],
+                [234, 224, 105],
+                [255, 92, 63],
+            ],
+            Mode::OpticalDepth => [
+                [10, 23, 51],
+                [34, 101, 145],
+                [62, 201, 188],
+                [255, 199, 98],
+                [219, 54, 91],
+            ],
             Mode::Off => [[0; 3]; 5],
         }
     }
@@ -97,18 +193,26 @@ impl Heatmap {
         ui.indent("atmosphere_heatmap", |ui| {
             egui::ComboBox::from_id_salt("field")
                 .selected_text(self.mode.label())
-                .width(148.)
+                .width(164.)
                 .show_ui(ui, |ui| {
-                    for mode in [Mode::Off, Mode::Temperature, Mode::Humidity, Mode::Wind] {
+                    for mode in [
+                        Mode::Off,
+                        Mode::Temperature,
+                        Mode::Humidity,
+                        Mode::Wind,
+                        Mode::Precipitation,
+                        Mode::Rain,
+                        Mode::Snow,
+                        Mode::VapourTransport,
+                        Mode::OpticalDepth,
+                    ] {
                         ui.selectable_value(&mut self.mode, mode, mode.label());
                     }
                 });
             if !self.enabled() {
                 return;
             }
-            if self.mode == Mode::Wind {
-                ui.small("Cloud transport wind");
-            } else {
+            if matches!(self.mode, Mode::Temperature | Mode::Humidity) {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.upper, false, "950 hPa")
                         .on_hover_text(
@@ -120,12 +224,24 @@ impl Heatmap {
                         );
                 });
             }
+            let note = match self.mode {
+                Mode::Wind => "Cloud transport wind",
+                Mode::Precipitation => "Rain and snow · mm/h",
+                Mode::Rain => "Surface rain · mm/h",
+                Mode::Snow => "Water equivalent · mm/h",
+                Mode::VapourTransport => "All levels · kg/(m·s)",
+                Mode::OpticalDepth => "Vertical optical depth · τ",
+                _ => "",
+            };
+            if !note.is_empty() {
+                ui.small(note);
+            }
             self.legend(ui);
         });
     }
 
     fn legend(self, ui: &mut egui::Ui) {
-        let (min, max, unit) = self.range();
+        let (ticks, unit) = self.scale();
         let width = ui.available_width().clamp(120., 195.);
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.), egui::Sense::hover());
         let mut mesh = egui::Mesh::default();
@@ -141,23 +257,62 @@ impl Heatmap {
             }
         }
         ui.painter().add(mesh);
-        for (align, x, value) in [
-            (egui::Align2::LEFT_BOTTOM, rect.left(), min),
-            (
-                egui::Align2::CENTER_BOTTOM,
-                rect.center().x,
-                (min + max) * 0.5,
-            ),
-            (egui::Align2::RIGHT_BOTTOM, rect.right(), max),
-        ] {
+        let detailed = !matches!(self.mode, Mode::Temperature | Mode::Humidity | Mode::Wind);
+        for (i, tick) in ticks.into_iter().enumerate() {
+            if !detailed && i % 2 == 1 {
+                continue;
+            }
+            let align = match i {
+                0 => egui::Align2::LEFT_BOTTOM,
+                4 => egui::Align2::RIGHT_BOTTOM,
+                _ => egui::Align2::CENTER_BOTTOM,
+            };
+            let label = if detailed {
+                format!("{tick}")
+            } else {
+                format!("{tick} {unit}")
+            };
             ui.painter().text(
-                egui::pos2(x, rect.bottom()),
+                egui::pos2(rect.left() + i as f32 * rect.width() / 4., rect.bottom()),
                 align,
-                format!("{value} {unit}"),
+                label,
                 egui::TextStyle::Small.resolve(ui.style()),
                 ui.visuals().text_color(),
             );
         }
         response.on_hover_text("Simulated values at the current Clock time. Colors stop changing beyond the ends of the scale.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weather::{
+        atmosphere::{Column, CELLS},
+        generated::Scenario,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn hovering_reads_interpolated_values_beyond_the_colour_scale() {
+        let dry = Arc::new(vec![Column::default(); CELLS]);
+        let mut wet = Column::default();
+        wet[12..].copy_from_slice(&[8., 1., 600., 800.]);
+        let wet = Arc::new(vec![wet; CELLS]);
+        let scenario = Scenario::from_fields(900., [dry, wet]);
+        let mut probe = Probe {
+            heatmap: Heatmap::default(),
+            scenario,
+        };
+        for (mode, expected) in [
+            (Mode::Precipitation, "Precipitation 4.50 mm/h"),
+            (Mode::Rain, "Rain 4.00 mm/h"),
+            (Mode::Snow, "Snow 0.50 mm/h"),
+            (Mode::VapourTransport, "Vapour transport 500 kg/(m·s)"),
+            (Mode::OpticalDepth, "Cloud optical depth 0.00"),
+        ] {
+            probe.heatmap.mode = mode;
+            assert_eq!(probe.reading(179.99, -32.), expected);
+        }
     }
 }

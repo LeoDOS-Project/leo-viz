@@ -19,6 +19,8 @@ pub const RADIUS: f32 = 6_371_000.;
 const DT: f32 = STEP as f32;
 const DY: f32 = PI * RADIUS / HEIGHT as f32;
 const GRAVITY: f32 = 9.81;
+// Hydrostatic mass per unit area of a 100 hPa slab in kg/m².
+const LAYER_MASS: f32 = 10_000. / GRAVITY;
 const DEPTH: f32 = 80.; // equivalent depth of the wave mode
 const RELIEF: &[u8; CELLS] = include_bytes!("relief.bin"); // scripts/weather-relief.py
 const LAND: &[u8; CELLS] = include_bytes!("land.bin"); // scripts/weather-land.py
@@ -36,8 +38,9 @@ struct Cell {
     north: f32,
     height: f32,
     layers: [Layer; N],
-    surface: f32,    // skin temperature anomaly in K
-    shear: [f32; 2], // upper minus lower velocity (m/s)
+    precipitation: [f32; 2], // surface rain and snow, kg/kg of one slab per step
+    surface: f32,            // skin temperature anomaly in K
+    shear: [f32; 2],         // upper minus lower velocity (m/s)
 }
 
 #[derive(Clone, Copy)]
@@ -561,7 +564,7 @@ impl Run {
                 warming += layer.adjust(PRESSURE[j], SPREAD[j]);
             }
             let before = dst.layers.iter().map(|l| l.temperature).sum::<f32>();
-            precipitate(&mut dst.layers);
+            dst.precipitation = precipitate(&mut dst.layers);
             warming += dst.layers.iter().map(|l| l.temperature).sum::<f32>() - before;
             // Net latent heating changes the column thickness.
             dst.height += (287. / GRAVITY) * (950.0_f32 / 250.).ln() * warming / N as f32;
@@ -627,21 +630,24 @@ impl Run {
     }
 }
 
-// Three vec4s per grid point for interpolation and GPU upload.
+// Four vec4s per grid point for interpolation and GPU upload.
 // East and north velocity (m/s), height perturbation (m), liquid-equivalent optical water path
 // (kg/m²), low and high water paths, low cloud breakup and convective weight.
-// The last vector stores temperature (°C) and relative humidity (%) at 950 and 550 hPa.
+// The third vector stores temperature (°C) and relative humidity (%) at 950 and 550 hPa.
+// The fourth holds rain and snow rates (mm/h) and east/north vapour transport (kg/m/s).
 // Each of the eight layers represents 100 hPa. For interpolation we store
 // the fourth root of liquid-equivalent optical water path and weight layer fractions by that
 // same root. This tapers the bank smoothly where it meets a dry cell,
 // without changing the mass in the solver. Decode in air and generated_clouds.wgsl.
-pub type Column = [f32; 12];
+pub type Column = [f32; 16];
 pub type Field = Arc<Vec<Column>>;
 
 fn column(cells: &[Cell], i: usize, r: Row) -> Column {
     let c = &cells[i];
     let [du, dv] = c.shear;
     let mut moment = 0.;
+    let mut vapour = 0.;
+    let mut vapour_moment = 0.;
     let mut deficit = 1.0_f32;
     let mut humidity = [0.; N];
     let mut water = 0.;
@@ -650,6 +656,11 @@ fn column(cells: &[Cell], i: usize, r: Row) -> Column {
     for (j, (layer, pressure)) in c.layers.iter().zip(PRESSURE).enumerate() {
         humidity[j] = layer.vapour / saturation(layer.temperature, pressure);
         deficit = deficit.min(1. - humidity[j]);
+        // Integrate each velocity component before computing the magnitude.
+        // The layer velocity is the mean plus LEVEL[j] times the shear.
+        let moisture = layer.vapour * LAYER_MASS;
+        vapour += moisture;
+        vapour_moment += moisture * LEVEL[j];
         let mass = layer.optical_water() * 10000. / GRAVITY;
         if j < 2 {
             low += mass;
@@ -663,6 +674,8 @@ fn column(cells: &[Cell], i: usize, r: Row) -> Column {
     let level = moment / (water + 0.005);
     let root = water.sqrt().sqrt();
     let layer_weight = root / water.max(1e-12);
+    // One kg/m² is one mm of water, including the melted equivalent of snow.
+    let [rain, snow] = c.precipitation.map(|q| q * LAYER_MASS * (3600. / DT));
     let [bottom, middle] = [c.layers[0], c.layers[3]];
     let [w, e, n, s] = neighbours(i).map(|k| &cells[k]);
     let convergence = 0.5 * ((w.east - e.east) / r.dx + (s.north - n.north) / DY);
@@ -683,6 +696,10 @@ fn column(cells: &[Cell], i: usize, r: Row) -> Column {
         100. * humidity[0].clamp(0., 1.),
         c.layers[4].temperature,
         100. * humidity[4].clamp(0., 1.),
+        rain,
+        snow,
+        c.east * vapour + du * vapour_moment,
+        c.north * vapour + dv * vapour_moment,
     ]
 }
 
@@ -809,6 +826,25 @@ mod tests {
     }
 
     #[test]
+    fn surface_rates_and_vapour_transport_use_the_slab_mass() {
+        let mut cells = vec![Cell::default(); CELLS];
+        let r = Row::new(0, 0.);
+        // 0.5 and 0.125 kg/m² fall out in one half-hour step.
+        cells[0].precipitation = [0.5 / LAYER_MASS, 0.125 / LAYER_MASS];
+        // Moisture in the lowest slab sees the mean wind minus half the shear.
+        cells[0].layers[0].vapour = 0.001;
+        cells[0].shear = [12., -8.];
+        let air = column(&cells, 0, r);
+        assert!((air[12] - 1.).abs() < 1e-6);
+        assert!((air[13] - 0.25).abs() < 1e-6);
+        assert!((air[14] + 6. * 10. / GRAVITY).abs() < 1e-5);
+        assert!((air[15] - 4. * 10. / GRAVITY).abs() < 1e-5);
+        // Equal moist layers flowing in opposite directions cancel.
+        cells[0].layers[N - 1].vapour = 0.001;
+        assert_eq!(&column(&cells, 0, r)[14..], &[0., 0.]);
+    }
+
+    #[test]
     fn solar_heating_follows_utc_longitude_and_season() {
         let equator = Row::new(HEIGHT / 2, 0.);
         let north = Row::new(HEIGHT / 8, 1.);
@@ -865,6 +901,7 @@ mod tests {
             run.advance();
             for c in &run.cells {
                 assert!(c.east.hypot(c.north) < 100.);
+                assert!(c.precipitation.iter().all(|q| q.is_finite() && *q >= 0.));
                 assert!(c.layers.iter().all(|l| l.vapour >= 0.
                     && l.liquid >= 0.
                     && l.ice >= 0.
@@ -873,6 +910,8 @@ mod tests {
                     && (-110.0..60.0).contains(&l.temperature)));
             }
         }
+        assert!(run.cells.iter().any(|c| c.precipitation[0] > 0.));
+        assert!(run.cells.iter().any(|c| c.precipitation[1] > 0.));
         let changed = before
             .iter()
             .zip(&run.cells)

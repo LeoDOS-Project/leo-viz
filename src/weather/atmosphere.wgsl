@@ -1,7 +1,7 @@
 // Interpolate adjacent half-hour states along the local velocity. This is the
 // GPU equivalent of Scenario::air. X wraps, Y clamps at the polar row.
 struct Low { axis_scale: vec4f, spin: vec4f };
-struct Parameters { grid: vec4f, lows: array<Low,36> };
+struct Parameters { grid: vec4f, display: vec4f, lows: array<Low,36> };
 @group(0) @binding(0) var<uniform> params: Parameters;
 @group(0) @binding(1) var<storage, read> frames: array<vec4f>;
 @group(0) @binding(2) var field: texture_storage_2d_array<rgba16float, write>;
@@ -16,7 +16,7 @@ fn sample_frame(p: vec2f, frame: i32, layer: i32) -> vec4f {
     let b = (a+1) % w;
     let j = (xy.y + frame*h)*w;
     let k = (min(xy.y+1, h-1) + frame*h)*w;
-    return mix(mix(frames[3*(j+a)+layer], frames[3*(j+b)+layer], f.x), mix(frames[3*(k+a)+layer], frames[3*(k+b)+layer], f.x), f.y);
+    return mix(mix(frames[4*(j+a)+layer], frames[4*(j+b)+layer], f.x), mix(frames[4*(k+a)+layer], frames[4*(k+b)+layer], f.x), f.y);
 }
 
 // Differential rotation of broad formations, mirrored in Scenario::circulation.
@@ -52,6 +52,7 @@ fn interpolate(@builtin(global_invocation_id) id: vec3u) {
     textureStore(field, vec2i(id.xy), 0, vec4f(wind,moisture));
     textureStore(field, vec2i(id.xy), 1, layers);
     textureStore(field, vec2i(id.xy), 2, circulation(uv));
-    let diagnostics = mix(sample_frame(p-t*d,0,2), sample_frame(p+(1.0-t)*d,1,2),t);
+    let layer = i32(params.display.x);
+    let diagnostics = mix(sample_frame(p-t*d,0,layer), sample_frame(p+(1.0-t)*d,1,layer),t);
     textureStore(field, vec2i(id.xy), 3, diagnostics);
 }

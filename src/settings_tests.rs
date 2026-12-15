@@ -268,7 +268,15 @@ fn atmosphere_heatmaps_have_units_and_are_independent_of_clouds_and_wind() {
     click_settings(&mut app, &ctx, "550 hPa");
     let labels = settings_frame(&mut app, &ctx, vec![]);
     assert!(labels.iter().any(|(s, _)| s == "-60 °C"));
-    for (mode, label) in [(Mode::Humidity, "100 %"), (Mode::Wind, "40 m/s")] {
+    for (mode, label) in [
+        (Mode::Humidity, "100 %"),
+        (Mode::Wind, "40 m/s"),
+        (Mode::Precipitation, "Rain and snow · mm/h"),
+        (Mode::Rain, "Surface rain · mm/h"),
+        (Mode::Snow, "Water equivalent · mm/h"),
+        (Mode::VapourTransport, "All levels · kg/(m·s)"),
+        (Mode::OpticalDepth, "Vertical optical depth · τ"),
+    ] {
         app.viewer.tabs[0].settings.heatmap.mode = mode;
         let labels = settings_frame(&mut app, &ctx, vec![]);
         assert!(labels.iter().any(|(s, _)| s == label));

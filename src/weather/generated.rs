@@ -133,6 +133,10 @@ impl Scenario {
             mix(a[9], b[9]),
             mix(a[10], b[10]),
             mix(a[11], b[11]),
+            mix(a[12], b[12]),
+            mix(a[13], b[13]),
+            mix(a[14], b[14]),
+            mix(a[15], b[15]),
         ]
     }
 
