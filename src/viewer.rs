@@ -4343,6 +4343,7 @@ impl ViewerState {
                             name,
                             &strip,
                             pushbroom_settings.swath_km,
+                            crate::weather::clock_seconds(self.start_timestamp, 0.0),
                             &scenario,
                         );
                     } else {

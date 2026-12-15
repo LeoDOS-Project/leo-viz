@@ -3031,6 +3031,7 @@ impl eframe::App for App {
             &mut self.viewer.tabs[active],
             active,
             self.viewer.start_timestamp,
+            self.viewer.weather.footprint.as_ref(),
             &mut self.simulation_ui.open,
         ) {
             self.viewer

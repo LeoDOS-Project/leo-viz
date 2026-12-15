@@ -150,6 +150,22 @@ pub(crate) struct History {
 pub(crate) struct ImageLine {
     pub edges: [Vector; 2],
     pub distance_km: f64,
+    pub time: f64,
+    pub radius_ratio: f64,
+}
+
+impl ImageLine {
+    pub fn interpolate(&self, next: &Self, fraction: f64) -> Self {
+        let mix = |a: f64, b: f64| a + fraction * (b - a);
+        Self {
+            edges: std::array::from_fn(|side| {
+                std::array::from_fn(|axis| mix(self.edges[side][axis], next.edges[side][axis]))
+            }),
+            distance_km: mix(self.distance_km, next.distance_km),
+            time: mix(self.time, next.time),
+            radius_ratio: mix(self.radius_ratio, next.radius_ratio),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -216,6 +232,7 @@ impl History {
             samples[0].centre = normalized(std::array::from_fn(|i| {
                 samples[0].centre[i] * (1.0 - fraction) + samples[1].centre[i] * fraction
             }))?;
+            samples[0].radius_ratio += fraction * (samples[1].radius_ratio - samples[0].radius_ratio);
             samples[0].time = cutoff;
         }
         let mut lines: Vec<ImageLine> = Vec::new();
@@ -231,32 +248,31 @@ impl History {
                 samples[(i + 1).min(samples.len() - 1)].centre,
                 samples[i.saturating_sub(1)].centre,
             );
-            let mut edges = scanline(
+            let edges = scanline(
                 samples[i].centre,
                 direction,
                 settings.swath_km,
                 radius,
                 samples[i].radius_ratio,
             )?;
+            let line = ImageLine {
+                edges,
+                distance_km: distance,
+                time: samples[i].time,
+                radius_ratio: samples[i].radius_ratio,
+            };
             if distance > settings.image_length_km {
                 let previous = lines.last()?;
                 let fraction = (settings.image_length_km - previous.distance_km)
                     / (distance - previous.distance_km);
-                for side in 0..2 {
-                    edges[side] = normalized(std::array::from_fn(|axis| {
-                        previous.edges[side][axis] * (1.0 - fraction) + edges[side][axis] * fraction
-                    }))?;
+                let mut end = previous.interpolate(&line, fraction);
+                for edge in &mut end.edges {
+                    *edge = normalized(*edge)?;
                 }
-                lines.push(ImageLine {
-                    edges,
-                    distance_km: settings.image_length_km,
-                });
+                lines.push(end);
                 break;
             }
-            lines.push(ImageLine {
-                edges,
-                distance_km: distance,
-            });
+            lines.push(line);
         }
         (distance > 0.001).then_some(ImageStrip {
             lines,
@@ -269,7 +285,14 @@ impl History {
 }
 
 impl ImageStrip {
-    pub fn surface_samples(&self, width_km: f64, mut visit: impl FnMut(f64, f64)) {
+    /// Visit ground points with the cosines of the solar and viewing zenith angles.
+    pub fn surface_samples(
+        &self,
+        width_km: f64,
+        epoch: f64,
+        mut visit: impl FnMut(f64, f64, f64, f64),
+    ) {
+        use leo_sim::geometry::{dot, gmst, sun_direction};
         let Some(last) = self.lines.last().filter(|line| self.lines.len() >= 2 && line.distance_km > 0.0) else {
             return;
         };
@@ -286,17 +309,30 @@ impl ImageStrip {
             let a = &self.lines[segment];
             let b = &self.lines[segment + 1];
             let along = (distance - a.distance_km) / (b.distance_km - a.distance_km);
-            let edges: [Vector; 2] = std::array::from_fn(|side| {
-                std::array::from_fn(|axis| {
-                    a.edges[side][axis] * (1.0 - along) + b.edges[side][axis] * along
-                })
-            });
+            let line = a.interpolate(b, along);
+            let edges = line.edges;
+            // For a nadir sweep the observer is directly above the scanline midpoint.
+            let Some(centre) = normalized(std::array::from_fn(|i| edges[0][i] + edges[1][i])) else {
+                continue;
+            };
+            let satellite = scale(centre, line.radius_ratio);
+            let unix = epoch + line.time;
+            let [sx, sy, sz] = sun_direction(unix);
+            let (s, c) = gmst(unix).sin_cos();
+            let sun = [c * sx - s * sz, sy, s * sx + c * sz];
             for col in 0..cols {
                 let across = (col as f64 + 0.5) / cols as f64;
                 let [x, y, z]: Vector = std::array::from_fn(|axis| {
                     edges[0][axis] * (1.0 - across) + edges[1][axis] * across
                 });
-                visit((-z).atan2(x).to_degrees(), y.atan2(x.hypot(z)).to_degrees());
+                let Some(normal) = normalized([x, y, z]) else { continue };
+                let Some(view) = normalized(sub(satellite, normal)) else { continue };
+                visit(
+                    (-z).atan2(x).to_degrees(),
+                    y.atan2(x.hypot(z)).to_degrees(),
+                    dot(normal, sun).clamp(-1.0, 1.0),
+                    dot(normal, view).clamp(-1.0, 1.0),
+                );
             }
         }
     }
@@ -600,6 +636,7 @@ impl<'a> Overlay<'a> {
                     samples[0].centre[i] * (1.0 - t) + samples[1].centre[i] * t
                 }))
                 .unwrap_or(samples[1].centre);
+                samples[0].radius_ratio += t * (samples[1].radius_ratio - samples[0].radius_ratio);
                 samples[0].time = cutoff;
             }
             let indices = drawing_samples(&samples, pixel_radius, self.settings.trail_s);
@@ -801,6 +838,9 @@ mod tests {
             .lines
             .windows(2)
             .all(|lines| lines[1].distance_km > lines[0].distance_km));
+        let last = strip.lines.last().unwrap();
+        let elapsed = settings.image_length_km / (R * 0.05_f64.to_radians());
+        assert!((last.time - (19.0 - elapsed)).abs() < 1e-8);
         for line in strip.lines {
             assert!(
                 (angular_distance(line.edges[0], line.edges[1]) * R - settings.swath_km).abs()
@@ -808,6 +848,35 @@ mod tests {
             );
         }
         assert!(history.image_strip(3, 0, 0, settings, R).is_none());
+    }
+
+    #[test]
+    fn strip_uses_scan_time_and_local_view_angle() {
+        use leo_sim::geometry::{gmst, sun_direction};
+        let epoch = 946728000.0;
+        let width = 300.0;
+        let edges = scanline([1., 0., 0.], [0., 1., 0.], width, R, 1.08).unwrap();
+        let line = |distance_km, time| ImageLine { edges, distance_km, time, radius_ratio: 1.08 };
+        let strip = ImageStrip {
+            lines: vec![line(0., 10.), line(6., 0.)],
+            source: 0,
+            time: 10.,
+        };
+        let mut count = 0;
+        strip.surface_samples(width, epoch, |lon, lat, sun, view| {
+            let time = epoch + if count < 64 { 7.5 } else { 2.5 };
+            let inertial = ground_position(lat, lon, 1., gmst(time));
+            assert!((sun - dot(inertial, sun_direction(time))).abs() < 1e-10);
+            assert!(sun > 0.9);
+            let ground = ground_position(lat, lon, R, 0.);
+            let sat = [1.08 * R, 0., 0.];
+            let angle = leo_sim::geometry::elevation(ground, sat);
+            assert!((view - angle.to_radians().sin()).abs() < 1e-10);
+            if count == 0 { assert!(view < 0.97); }
+            count += 1;
+        });
+        assert_eq!(count, 128);
+        strip.surface_samples(width, epoch + 43200., |_, _, sun, _| assert!(sun < -0.9));
     }
 
     #[test]

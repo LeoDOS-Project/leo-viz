@@ -105,7 +105,7 @@ fn planet_settings_group_rendering_and_application_controls() {
         "Static clouds",
         "ESRI Tiles",
         "Place names",
-        "Weather",
+        "Atmosphere",
         "Clouds",
         "Cloud cover",
         "Wind",
@@ -123,11 +123,11 @@ fn planet_settings_group_rendering_and_application_controls() {
     }
     assert!(rect(&labels, "Rendering").left() > rect(&labels, "Display:").left());
     assert!(rect(&labels, "Projection:").left() > rect(&labels, "Rendering").left());
-    assert!(rect(&labels, "Clouds").left() > rect(&labels, "Weather").left());
+    assert!(rect(&labels, "Clouds").left() > rect(&labels, "Atmosphere").left());
     assert!(rect(&labels, "Cloud cover").left() > rect(&labels, "Clouds").left());
     for section in [
         "Clock",
-        "Weather",
+        "Atmosphere",
         "Application",
         "Camera",
         "Constellations",
@@ -314,7 +314,7 @@ fn planet_sections_are_not_shown_in_other_display_modes() {
         assert!(labels.iter().any(|(text, _)| text == "Display:"));
         for section in [
             "Rendering",
-            "Weather",
+            "Atmosphere",
             "Clouds",
             "Application",
             "Camera",

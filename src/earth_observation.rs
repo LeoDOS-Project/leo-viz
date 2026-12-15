@@ -207,6 +207,7 @@ impl Panel {
         tab: &mut TabConfig,
         tab_idx: usize,
         epoch: DateTime<Utc>,
+        footprint: Option<&crate::weather::FootprintCloudCover>,
     ) -> Option<ForecastRequest> {
         let context = ui.ctx().clone();
         let ctx = &context;
@@ -225,6 +226,9 @@ impl Panel {
                 ui.label("Select a tab with an Earth globe."); return;
             }
             tab.settings.pushbroom.ui(ui,true);
+            if tab.settings.pushbroom.enabled && tab.settings.show_simulated_clouds {
+                sidebar::visibility(ui, footprint.filter(|r| r.tab == tab_idx));
+            }
             if crate::orbit_presets::has_worldview(&tab.planets[self.planet]) {
                 crate::orbit_presets::worldview_note(ui);
             }

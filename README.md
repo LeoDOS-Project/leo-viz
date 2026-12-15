@@ -614,9 +614,9 @@ clouds and acquisition scheduling still govern usable observations. Terminal and
 compute profiles remain editable.
 
 
-## Simulated weather
+## Atmosphere
 
-In the Earth view, turn on **Weather → Clouds → Cloud cover**. The Clock
+In the Earth view, turn on **Atmosphere → Clouds → Cloud cover**. The Clock
 controls the atmosphere. **Simulated wind** shows the local direction of
 transport, weighted towards the levels carrying cloud water. Streaks move at
 an illustrative speed and stop when the Clock pauses. A small number move
@@ -629,10 +629,28 @@ within each grid cell. This produces more thin cloud near clear areas.
 The distribution is tuned for roughly 67% average global coverage. Coverage
 varies with the weather and is measured independently at each sample time.
 
-For the selected pushbroom strip, **Light blocked** estimates
-the average loss of the direct vertical beam, using the current atmosphere
-across the whole strip. It leaves the image preview and capture scheduling
-unchanged.
+With **Cloud cover** enabled, turn on **Pushbroom sweeps** under
+**Earth Observation → Observation model**. Advance the Clock until the
+satellite has recorded two scanlines. **Optical visibility** follows the
+most recently selected satellite camera or the first available satellite.
+The report follows the live strip even if an image preview is frozen.
+
+**Clear and sunlit** is the fraction of the strip with the Sun above the
+horizon and visible optical depth below 0.3. **Direct signal** estimates
+the mean reflected ground signal relative to a cloudless overhead Sun.
+**Clear sky** shows the same estimate with clouds removed at the actual
+solar angles. The separate **Vertical light loss** under **Atmosphere**
+measures cloud attenuation along a single vertical path, even at night.
+
+For each point with the Sun and satellite above the horizon, the direct
+signal is `s × exp(−τ/s − τ/v)`, where `s` and `v` are the cosines of the
+local solar and viewing zenith angles and `τ` is vertical cloud optical
+depth. Other points contribute zero. Solar position and satellite altitude
+follow the recorded scanlines. Both paths use the same local column of
+the current simulated atmosphere. This approximation is less reliable near
+the horizon and at cloud edges. It assumes a Lambertian surface and omits
+diffuse light, terrain shadows and sensor response. This diagnostic leaves
+the image preview, capture scheduling and geometric coverage unchanged.
 
 The CPU advances a rotating shallow-water model on a 192 × 96 grid in
 30-minute steps. It evolves a mean wind and an upper-to-lower wind

@@ -8,6 +8,7 @@ mod thermodynamics;
 pub(crate) mod wind;
 
 const COVERAGE_INTERVAL_SECONDS: f64 = 300.0;
+const CLOUD_THRESHOLD: f32 = 0.3;
 
 pub(crate) fn clock_seconds(start: chrono::DateTime<chrono::Utc>, elapsed: f64) -> f64 {
     start.timestamp() as f64 + f64::from(start.timestamp_subsec_nanos()) * 1.0e-9 + elapsed
@@ -24,6 +25,18 @@ pub(crate) struct FootprintCloudCover {
     pub tab: usize,
     pub name: String,
     pub blocked: f64,
+    pub clear_daylight: f64,
+    pub clear_signal: f64,
+    pub direct_signal: f64,
+}
+
+// Direct radiance from a Lambertian surface relative to a clear overhead Sun.
+// Assume each slanted path crosses the same plane-parallel cloud column.
+fn direct_signal(depth: f64, sun: f64, view: f64) -> f64 {
+    if sun <= 0.0 || view <= 0.0 {
+        return 0.0;
+    }
+    sun * (-depth / sun - depth / view).exp()
 }
 
 impl Weather {
@@ -56,7 +69,7 @@ impl Weather {
             let offset = if row % 2 == 0 { 0.25 } else { 0.75 };
             for col in 0..LONGITUDES {
                 let lon = (f64::from(col) + offset) * 360.0 / f64::from(LONGITUDES) - 180.0;
-                cloudy += f64::from(scenario.optical_depth(lon, lat) >= 0.3);
+                cloudy += f64::from(scenario.optical_depth(lon, lat) >= CLOUD_THRESHOLD);
             }
         }
         let coverage = cloudy / f64::from(LATITUDE_BANDS * LONGITUDES);
@@ -70,19 +83,31 @@ impl Weather {
         name: String,
         strip: &crate::pushbroom::ImageStrip,
         width_km: f64,
+        epoch: f64,
         scenario: &generated::Scenario,
     ) {
         let mut blocked = 0.0;
-        let mut count = 0;
-        strip.surface_samples(width_km, |lon, lat| {
+        let mut clear_daylight = 0.0;
+        let mut clear_signal = 0.0;
+        let mut signal = 0.0;
+        let mut count = 0.0;
+        strip.surface_samples(width_km, epoch, |lon, lat, sun, view| {
             let depth = scenario.optical_depth(lon, lat);
             blocked += f64::from(-(-depth).exp_m1());
-            count += 1;
+            if sun > 0.0 && view > 0.0 {
+                clear_daylight += f64::from(depth < CLOUD_THRESHOLD);
+                clear_signal += sun;
+                signal += direct_signal(f64::from(depth), sun, view);
+            }
+            count += 1.0;
         });
-        self.footprint = (count > 0).then(|| FootprintCloudCover {
+        self.footprint = (count > 0.0).then(|| FootprintCloudCover {
             tab,
             name,
-            blocked: blocked / f64::from(count),
+            blocked: blocked / count,
+            clear_daylight: clear_daylight / count,
+            clear_signal: clear_signal / count,
+            direct_signal: signal / count,
         });
     }
 }
@@ -90,6 +115,18 @@ impl Weather {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_signal_accounts_for_both_paths_and_illumination() {
+        assert_eq!(direct_signal(0., 1., 1.), 1.);
+        assert_eq!(direct_signal(0., 0.5, 1.), 0.5);
+        assert_eq!(direct_signal(0., -0.1, 1.), 0.);
+        assert_eq!(direct_signal(0., 0., 1.), 0.);
+        assert_eq!(direct_signal(0., 1., 0.), 0.);
+        assert!((direct_signal(1., 1., 1.) - (-2_f64).exp()).abs() < 1e-12);
+        assert!((direct_signal(1., 1., 0.5) - (-3_f64).exp()).abs() < 1e-12);
+        assert!((direct_signal(1., 0.5, 1.) - 0.5 * (-3_f64).exp()).abs() < 1e-12);
+    }
 
     #[test]
     fn coverage_tracks_the_clock_and_reuses_the_current_interval() {

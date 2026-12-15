@@ -15,6 +15,44 @@ fn text_position(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<
 }
 
 #[test]
+fn optical_visibility_follows_the_active_strip_and_cloud_toggle() {
+    let ctx = egui::Context::default();
+    let epoch = DateTime::from_timestamp(946728000, 0).unwrap();
+    let mut tab = TabConfig::new("Earth".into());
+    let mut panel = Panel::default();
+    let mut report = crate::weather::FootprintCloudCover {
+        tab: 0,
+        name: "Sample satellite".into(),
+        blocked: 0.4,
+        clear_daylight: 0.25,
+        clear_signal: 0.5,
+        direct_signal: 0.125,
+    };
+    let mut frame = |report: &crate::weather::FootprintCloudCover, enabled, clouds| {
+        tab.settings.pushbroom.enabled = enabled;
+        tab.settings.show_simulated_clouds = clouds;
+        ctx.run_ui(Default::default(), |ui| {
+            panel.ui(ui, &mut tab, 0, epoch, Some(report));
+        }).shapes
+    };
+    let shapes = frame(&report, true, true);
+    for label in ["Optical visibility", "Sample satellite", "Direct signal 12.5%",
+                  "Clear sky 50.0%", "Clear and sunlit 25.0%"] {
+        assert!(text_position(&shapes, label).is_some(), "{label}");
+    }
+    assert!(text_position(&frame(&report, true, false), "Optical visibility").is_none());
+    assert!(text_position(&frame(&report, false, true), "Optical visibility").is_none());
+    report.clear_signal = 0.;
+    report.direct_signal = 0.;
+    report.clear_daylight = 0.;
+    let shapes = frame(&report, true, true);
+    assert!(text_position(&shapes, "Night").is_some());
+    assert!(text_position(&shapes, "Direct signal 0.0%").is_some());
+    report.tab = 1;
+    assert!(text_position(&frame(&report, true, true), "Sample satellite").is_none());
+}
+
+#[test]
 fn sampler_selects_only_its_globe_and_changed_configuration_clears_results() {
     let ctx = egui::Context::default();
     let epoch = DateTime::from_timestamp(946728000, 0).unwrap();
@@ -39,7 +77,7 @@ fn sampler_selects_only_its_globe_and_changed_configuration_clears_results() {
                 ..Default::default()
             },
             |ui| {
-                p.ui(ui, tab, 0, epoch);
+                p.ui(ui, tab, 0, epoch, None);
             },
         )
     };
@@ -226,7 +264,7 @@ fn designer_buttons_add_the_daily_preset_and_open_its_repeat_cycle_forecast() {
                 ..Default::default()
             },
             |ui| {
-                request = p.ui(ui, tab, 0, epoch);
+                request = p.ui(ui, tab, 0, epoch, None);
             },
         );
         (output, request)
@@ -318,7 +356,7 @@ fn literature_button_adds_the_design_and_leaves_j2_forecast_available() {
                 ..Default::default()
             },
             |ui| {
-                request = p.ui(ui, tab, 0, epoch);
+                request = p.ui(ui, tab, 0, epoch, None);
             },
         );
         (output, request)

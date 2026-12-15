@@ -28,8 +28,8 @@ fn cloud_report(
     {
         ui.small(&report.name);
         let blocked = 100.0 * report.blocked;
-        ui.label(format!("Light blocked {blocked:.0}%"))
-            .on_hover_text("Estimated direct visible light lost through the simulated liquid cloud column across the current strip.");
+        ui.label(format!("Vertical light loss {blocked:.0}%"))
+            .on_hover_text("Average direct light lost through cloud water and ice along a vertical path over the strip. Earth Observation also estimates the signal along the Sun and satellite paths.");
     }
 }
 
@@ -433,8 +433,8 @@ impl ViewerState {
                         crate::map_places::source_settings(ui);
                     });
                 });
-                ui.label(egui::RichText::new("Weather").strong());
-                ui.indent("planet_weather", |ui| {
+                ui.label(egui::RichText::new("Atmosphere").strong());
+                ui.indent("planet_atmosphere", |ui| {
                     ui.label(egui::RichText::new("Clouds").strong());
                     ui.indent("weather_clouds", |ui| {
                         ui.add_enabled(

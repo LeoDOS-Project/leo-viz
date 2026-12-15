@@ -3,6 +3,29 @@ use crate::{aoi::AoiGenerator, celestial::CelestialBody, config::TabConfig};
 use chrono::{DateTime, Utc};
 use eframe::egui;
 
+pub(super) fn visibility(ui: &mut egui::Ui, report: Option<&crate::weather::FootprintCloudCover>) {
+    ui.strong("Optical visibility");
+    let Some(report) = report else {
+        ui.small("Waiting for simulated clouds and two scanlines. Advance the Clock to build a strip.");
+        return;
+    };
+    ui.small(&report.name);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Direct signal {:.1}%", 100.0 * report.direct_signal))
+            .on_hover_text("Mean direct light reflected from the ground to the satellite, relative to clear sky with the Sun overhead. Includes both paths through the clouds. Diffuse light is excluded.");
+        ui.separator();
+        if report.clear_signal > 0.0 {
+            ui.label(format!("Clear sky {:.1}%", 100.0 * report.clear_signal))
+                .on_hover_text("Expected signal at the same solar angles if all clouds were removed.");
+        } else {
+            ui.label("Night");
+        }
+    });
+    ui.label(format!("Clear and sunlit {:.1}%", 100.0 * report.clear_daylight))
+        .on_hover_text("Share of the swept area with the Sun above the horizon and visible optical depth below 0.3. Image quality also depends on the sensor.");
+    ui.small("Radar (SAR) can generally image through clouds and at night.");
+}
+
 impl Panel {
     pub fn available_for(tab: &TabConfig) -> bool {
         tab.slides.is_none()
@@ -36,6 +59,7 @@ impl Panel {
         tab: &mut TabConfig,
         tab_idx: usize,
         epoch: DateTime<Utc>,
+        footprint: Option<&crate::weather::FootprintCloudCover>,
         simulation_open: &mut bool,
     ) -> Option<ForecastRequest> {
         if !self.ensure_earth(tab) {
@@ -89,7 +113,7 @@ impl Panel {
                             .id_salt("sidebar-model")
                             .default_open(true)
                             .show(ui, |ui| {
-                                request = self.ui(ui, tab, tab_idx, epoch);
+                                request = self.ui(ui, tab, tab_idx, epoch, footprint);
                             });
                         if model.body_returned.is_none() {
                             self.suspend();
@@ -187,7 +211,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    panel.sidebar(ctx, &mut aoi, &mut tab, 0, epoch, &mut simulation_open);
+                    panel.sidebar(ctx, &mut aoi, &mut tab, 0, epoch, None, &mut simulation_open);
                     available = ctx.available_rect();
                 },
             );
@@ -263,7 +287,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    panel.sidebar(ctx, &mut aoi, &mut tab, 0, epoch, &mut simulation_open);
+                    panel.sidebar(ctx, &mut aoi, &mut tab, 0, epoch, None, &mut simulation_open);
                 },
             );
         }
@@ -281,7 +305,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                panel.sidebar(ctx, &mut aoi, &mut tab, 0, epoch, &mut simulation_open);
+                panel.sidebar(ctx, &mut aoi, &mut tab, 0, epoch, None, &mut simulation_open);
                 available = ctx.available_rect();
             },
         );
@@ -299,7 +323,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                panel.sidebar(ctx, &mut aoi, &mut tab, 0, epoch, &mut simulation_open);
+                panel.sidebar(ctx, &mut aoi, &mut tab, 0, epoch, None, &mut simulation_open);
                 available = ctx.available_rect();
             },
         );

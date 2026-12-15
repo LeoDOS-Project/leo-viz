@@ -930,17 +930,13 @@ fn crop_strip(strip: &ImageStrip, visible: impl Into<ImageRegion>) -> ImageStrip
             }
             let along =
                 (distance - a.distance_km) / (b.distance_km - a.distance_km).max(f64::EPSILON);
-            let edges = [visible.min[0], visible.max[0]].map(|across| {
-                std::array::from_fn(|axis| {
-                    let left = a.edges[0][axis] * (1.0 - along) + b.edges[0][axis] * along;
-                    let right = a.edges[1][axis] * (1.0 - along) + b.edges[1][axis] * along;
-                    left * (1.0 - across) + right * across
-                })
+            let mut line = a.interpolate(b, along);
+            let [left, right] = line.edges;
+            line.edges = [visible.min[0], visible.max[0]].map(|across| {
+                std::array::from_fn(|axis| left[axis] * (1.0 - across) + right[axis] * across)
             });
-            lines.push(crate::pushbroom::ImageLine {
-                edges,
-                distance_km: distance - start,
-            });
+            line.distance_km = distance - start;
+            lines.push(line);
         }
     }
     ImageStrip {
@@ -1231,10 +1227,14 @@ mod tests {
                 ImageLine {
                     edges: [point(0.2, left), point(0.2, right)],
                     distance_km: 0.0,
+                    time: 5.0,
+                    radius_ratio: 1.08,
                 },
                 ImageLine {
                     edges: [point(-0.2, left), point(-0.2, right)],
                     distance_km: 45.0,
+                    time: 0.0,
+                    radius_ratio: 1.08,
                 },
             ],
         }
