@@ -112,6 +112,8 @@ mod tests {
             low > 0.35 && high < 0.90 && high - low > 0.01,
             "{observations:?}"
         );
+        let mean = observations.iter().sum::<f64>() / observations.len() as f64;
+        assert!((mean - 0.67).abs() < 0.05, "{observations:?}");
         assert_eq!(coverage(299.), observations[0]);
         assert_eq!(coverage(0.), observations[0]);
     }

@@ -624,7 +624,12 @@ from crowded areas into gaps during playback.
 
 Every five simulated minutes, **Coverage** counts how many of 4,050 equal-area
 samples have a visible optical depth of at least 0.3. This threshold is a
-modelling choice. For the selected pushbroom strip, **Light blocked** estimates
+modelling choice. The model allows small pockets of more variable humidity
+within each grid cell. This produces more thin cloud near clear areas.
+The distribution is tuned for roughly 67% average global coverage. Coverage
+varies with the weather and is measured independently at each sample time.
+
+For the selected pushbroom strip, **Light blocked** estimates
 the average loss of the direct vertical beam, using the current atmosphere
 across the whole strip. It leaves the image preview and capture scheduling
 unchanged.

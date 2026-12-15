@@ -28,10 +28,33 @@ pub(super) fn saturation(t: f32, pressure: f32) -> f32 {
     0.622 * e / (pressure - 0.378 * e)
 }
 
+// Mean of the positive part of a uniformly distributed saturation excess.
+fn condensate(excess: f32, width: f32) -> f32 {
+    if excess >= width {
+        excess
+    } else if excess <= -width {
+        0.
+    } else {
+        (excess + width).powi(2) / (4. * width)
+    }
+}
+
+// A small fraction of a grid cell has more variable humidity. This lets
+// moist pockets condense in otherwise clear air. Both distributions have
+// the same mean. Narrow the core to preserve the original total variance.
+fn subgrid_condensate(excess: f32, width: f32) -> f32 {
+    const FRACTION: f32 = 0.055;
+    const SCALE: f32 = 1.75;
+    let core_scale = ((1. - FRACTION * SCALE * SCALE) / (1. - FRACTION)).sqrt();
+    let core = condensate(excess, width * core_scale);
+    let pockets = condensate(excess, width * SCALE);
+    core + FRACTION * (pockets - core)
+}
+
 impl Layer {
     pub fn adjust(&mut self, pressure: f32, spread: f32) -> f32 {
-        // Linearized saturation adjustment with a uniform distribution of
-        // humidity within a cell. Include heating from freezing existing drops.
+        // Linearized saturation adjustment includes heating from freezing
+        // existing drops.
         let t = self.temperature;
         let q = saturation(t, pressure);
         let fraction = frozen(t);
@@ -42,14 +65,7 @@ impl Layer {
         let freeze = FUSION * (cloud * fraction - self.ice);
         let excess = cloud + (self.vapour - q - slope * freeze) * response;
         let width = spread * q * response;
-        let amount = if excess >= width {
-            excess
-        } else if excess <= -width {
-            0.
-        } else {
-            (excess + width).powi(2) / (4. * width)
-        }
-        .min(cloud + self.vapour);
+        let amount = subgrid_condensate(excess, width).min(cloud + self.vapour);
         let new_ice = amount * fraction;
         let warming = VAPORIZATION * (amount - cloud) + FUSION * (new_ice - self.ice);
         self.vapour = (self.vapour + cloud - amount).max(0.);
@@ -144,6 +160,15 @@ mod tests {
     }
     fn energy(l: &Layer) -> f32 {
         l.temperature + VAPORIZATION * l.vapour - FUSION * (l.ice + l.snow)
+    }
+
+    #[test]
+    fn humidity_variability_adds_thin_cloud_at_the_margins() {
+        let thin = subgrid_condensate(-1.5, 1.);
+        assert!(thin > 0. && thin < 0.01);
+        assert_eq!(subgrid_condensate(-3., 1.), 0.);
+        assert_eq!(subgrid_condensate(3., 1.), 3.);
+        assert_eq!(subgrid_condensate(0., 0.), 0.);
     }
 
     #[test]
