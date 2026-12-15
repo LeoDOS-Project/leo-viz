@@ -4,6 +4,7 @@ mod atmosphere;
 pub(crate) mod generated;
 pub(crate) mod gpu;
 mod scheduler;
+mod thermodynamics;
 pub(crate) mod wind;
 
 const COVERAGE_INTERVAL_SECONDS: f64 = 300.0;

@@ -115,7 +115,7 @@ fn generated_optical_depth(lat_lon: vec2f) -> f32 {
     let high_factor = mix(cloud_sheet(veil,2.4),cloud_sheet(1.14*clusters+0.12*billow+0.21*edge,1.75),layers.w);
     let limit = min(2.0*local_water/(local_water+water+0.0001),1.25)
         *mix(1.0,cloud_sheet(streak+0.28*clusters+0.18*wx,2.2),0.68*flow.w);
-    return 125.0*limit*(layers.x*low_factor+middle*mid_factor+0.48*layers.y*high_factor);
+    return 125.0*limit*(layers.x*low_factor+middle*mid_factor+layers.y*high_factor);
 }
 
 fn apply_generated_clouds(terrain: vec3f, tau: f32, light: f32) -> vec3f {

@@ -1,8 +1,9 @@
-//! Forced shallow-water perturbations about a balanced zonal flow. Three moist layers
+//! Forced shallow-water perturbations about a balanced zonal flow. Eight moist layers
 //! are transported with height-dependent shear. All quantities are SI except pressure
 //! (hPa) and temperature (C). This is a synthetic atmosphere, not a forecast.
 
 use super::generated::noise;
+use super::thermodynamics::{overturn, precipitate, saturation, Layer, N, PRESSURE};
 use nalgebra::Vector3;
 use std::{
     collections::VecDeque,
@@ -19,60 +20,24 @@ const DT: f32 = STEP as f32;
 const DY: f32 = PI * RADIUS / HEIGHT as f32;
 const GRAVITY: f32 = 9.81;
 const DEPTH: f32 = 80.; // equivalent depth of the wave mode
-const PRESSURE: [f32; 3] = [880., 650., 420.];
+const RELIEF: &[u8; CELLS] = include_bytes!("relief.bin"); // scripts/weather-relief.py
 const LAND: &[u8; CELLS] = include_bytes!("land.bin"); // scripts/weather-land.py
 const FORCING_STEPS: i64 = 12;
 const WARMUP: i64 = 96; // two days of forcing before publishing a cold start
 const MAX_REPLAY: i64 = 144; // three days, including warm-up
-const CHECKPOINTS: usize = 16;
+                             // Full states are about 4 MB with eight moist levels. Keep a day and a
+                             // half of six-hour checkpoints, plus one day of compact rendering frames.
+const CHECKPOINTS: usize = 7;
 const FRAMES: usize = 48;
-
-#[derive(Clone, Copy, Default)]
-struct Layer {
-    temperature: f32,
-    vapour: f32,
-    liquid: f32,
-}
-
-fn saturation(t: f32, pressure: f32) -> f32 {
-    // Tetens saturation pressure over water and saturation specific humidity.
-    let e = 6.112 * (17.67 * t / (t + 243.5)).exp();
-    0.622 * e / (pressure - 0.378 * e)
-}
-
-impl Layer {
-    fn adjust(&mut self, pressure: f32, spread: f32) -> f32 {
-        // Linearize saturation including latent warming. Integrate the positive
-        // excess of total water over a uniform range of subcell humidities.
-        // Partial cloud can exist before the cell mean reaches saturation.
-        let q = saturation(self.temperature, pressure);
-        let slope =
-            q * 17.67 * 243.5 / (self.temperature + 243.5).powi(2) * (1. + 0.378 / 0.622 * q);
-        let response = 1. / (1. + 2490. * slope);
-        let excess = self.liquid + (self.vapour - q) * response;
-        let width = spread * q * response;
-        let liquid = if excess >= width {
-            excess
-        } else if excess <= -width {
-            0.
-        } else {
-            (excess + width).powi(2) / (4. * width)
-        };
-        let transfer = (liquid - self.liquid).min(self.vapour);
-        self.vapour -= transfer;
-        self.liquid += transfer;
-        let warming = 2490. * transfer;
-        self.temperature += warming;
-        warming
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 struct Cell {
     east: f32,
     north: f32,
     height: f32,
-    layers: [Layer; 3],
+    layers: [Layer; N],
+    surface: f32,    // skin temperature anomaly in K
+    shear: [f32; 2], // upper minus lower velocity (m/s)
 }
 
 #[derive(Clone, Copy)]
@@ -92,7 +57,7 @@ impl Row {
         let lat = PI * (0.5 - (y as f32 + 0.5) / HEIGHT as f32);
         let (sin, cos) = lat.sin_cos();
         let storm = (-((lat.abs() - 0.90) / 0.31).powi(2)).exp();
-        let tropical = (-((lat - 0.16 * season) / 0.24).powi(2)).exp();
+        let tropical = (-((lat - 0.10 * season) / 0.32).powi(2)).exp();
         Self {
             // Limit the zonal derivative near the pole for the gravity-wave CFL.
             dx: DY * cos.max(0.35),
@@ -108,8 +73,8 @@ impl Row {
 
     fn humidity(self, land: f32) -> f32 {
         // Dry descending air on the equatorward side of the storm tracks.
-        0.850 + 0.038 * self.tropical + 0.040 * self.storm
-            - land * (0.23 - 0.17 * self.tropical - 0.17 * self.storm)
+        0.848 - 0.018 * self.tropical + 0.055 * self.storm + 0.080 * self.sin.powi(8)
+            - land * (0.21 - 0.12 * self.tropical - 0.165 * self.storm - 0.09 * self.sin.powi(8))
     }
 }
 
@@ -145,6 +110,9 @@ impl Stencil {
             temperature: self.sample(l.map(|c| c.temperature)),
             vapour: self.sample(l.map(|c| c.vapour)),
             liquid: self.sample(l.map(|c| c.liquid)),
+            ice: self.sample(l.map(|c| c.ice)),
+            rain: self.sample(l.map(|c| c.rain)),
+            snow: self.sample(l.map(|c| c.snow)),
         }
     }
 }
@@ -167,6 +135,7 @@ struct Forcing {
     humidity: f32,
     lapse: f32,
     ascent: f32,
+    surface: f32,
 }
 
 fn bell(x: f32) -> f32 {
@@ -304,7 +273,8 @@ fn tropical_lows(field: &mut [Forcing], days: f64) {
         );
         let ocean = 1. - centre.sample(centre.indices.map(|i| LAND[i] as f32 / 255.));
         let humidity = centre.sample(centre.indices.map(|i| field[i].humidity));
-        let fuel = (0.8 + 3. * humidity).clamp(0., 1.);
+        let warmth = centre.sample(centre.indices.map(|i| field[i].surface));
+        let fuel = (0.72 + 3. * humidity + 0.12 * warmth).clamp(0., 1.);
         for y in 0..HEIGHT {
             let phi = hemi * PI * (0.5 - (y as f32 + 0.5) / HEIGHT as f32);
             if (phi - lat).abs() > 3. * radius {
@@ -367,10 +337,12 @@ fn forcing(step: i64) -> Vec<Forcing> {
             let broad = wave(3.2, offset);
             let front = wave(8.5, -offset);
             let land = LAND[y * WIDTH + x] as f32 / 255.;
-            // A sinuous tropical convergence belt and intermittent convection.
-            let belt = 0.115 * season + 0.075 * broad + 0.045 * (lon * 3. + phase(0.11)).sin();
-            let convergence = bell((r.sin - belt) / 0.080);
-            let convection = convergence * (0.8 + 0.75 * front).max(0.);
+            // Uneven surface warmth and travelling waves favour distinct
+            // convective regions. Avoid specifying an unbroken cloud belt.
+            let basin = noise(at(0.) * 1.6 + offset * 0.25);
+            let surface = 2.7 * broad + 1.3 * front + 3.8 * basin;
+            let convection =
+                r.tropical * (0.63 * front + 0.46 * basin + 0.28 * broad + 0.07).max(0.);
             let marine = (1. - land) * bell((r.sin.abs() - 0.39) / 0.24);
             // Maritime air near the eastern margins of ocean basins is
             // more likely to remain capped by a stable layer.
@@ -380,24 +352,17 @@ fn forcing(step: i64) -> Vec<Forcing> {
                 .sum::<f32>()
                 / (4. * 255.);
             let inversion = marine * (0.30 + 0.92 * east_land + 0.9 * broad).clamp(0., 1.);
-            // Moist air overruns denser air along a meandering polar front.
-            let boundary = r.sin.abs()
-                - 0.72
-                - 0.092 * broad
-                - 0.075 * (3. * lon - phase(0.52) + r.sin.signum()).sin();
-            let uplift = bell(boundary / 0.039) * (0.8 + 0.5 * front);
-            let dry = bell((boundary + 0.085) / 0.07);
             let marine_lid = inversion * (1. - convection).max(0.);
             field.push(Forcing {
-                height: (90. * broad + 23. * front) * r.cos.sqrt() - 35. * convection,
+                surface,
+                height: (90. * broad + 23. * front) * r.cos.sqrt() - 26. * convection,
                 humidity: -0.070 * broad
                     + 0.068 * front
-                    + 0.095 * convection
-                    + 0.155 * marine_lid
-                    + 0.25 * uplift
-                    - 0.07 * dry,
-                lapse: 2.8 * front + 3.0 * convection - 7.5 * marine_lid - 1.6 * uplift,
-                ascent: convection + uplift,
+                    + 0.042 * convection
+                    + 0.097 * basin * r.cos
+                    + 0.105 * marine_lid,
+                lapse: 2.8 * front + 1.6 * convection - 7.5 * marine_lid,
+                ascent: 0.46 * convection,
             });
         }
     }
@@ -408,20 +373,50 @@ fn forcing(step: i64) -> Vec<Forcing> {
     field
 }
 
-// Regularized thermal wind between the lower and upper levels. Use the
-// horizontal gradient of the middle layer and limit unresolved fronts.
-fn shear(cells: &[Cell], i: usize, r: Row) -> [f32; 2] {
-    let [w, e, n, s] = neighbours(i).map(|k| cells[k].layers[1].temperature);
-    let factor = 0.5 * 287. * (880.0_f32 / 420.).ln() * r.coriolis
-        / (r.coriolis.powi(2) + 0.00005_f32.powi(2));
+// Geostrophic part of the vertical wind difference. Thermal contrasts
+// also drive the evolving ageostrophic component in Run::advance.
+fn thermal_gradient(cells: &[Cell], i: usize, r: Row) -> [f32; 2] {
+    let [w, e, n, s] = neighbours(i).map(|k| {
+        let l = &cells[k].layers;
+        (l[1].temperature + l[3].temperature + l[5].temperature) / 3.
+    });
+    let factor = 0.5 * 287. * (950.0_f32 / 350.).ln();
+    [factor * (e - w) / r.dx, factor * (n - s) / DY]
+}
+
+fn initial_shear(cells: &[Cell], i: usize, r: Row) -> [f32; 2] {
+    let [gx, gy] = thermal_gradient(cells, i, r);
+    let factor = r.coriolis / (r.coriolis.powi(2) + 0.00005_f32.powi(2));
     [
-        (-factor * (n - s) / DY).clamp(-18., 18.),
-        (factor * (e - w) / r.dx).clamp(-18., 18.),
+        (-factor * gy).clamp(-25., 25.),
+        (factor * gx).clamp(-25., 25.),
     ]
 }
 
-const LEVEL: [f32; 3] = [-0.5, 0., 0.5];
-const SPREAD: [f32; 3] = [0.235, 0.205, 0.175];
+const LEVEL: [f32; N] = [-0.5, -0.41, -0.31, -0.18, -0.04, 0.12, 0.30, 0.50];
+const SPREAD: [f32; N] = [0.215, 0.23, 0.22, 0.20, 0.20, 0.20, 0.19, 0.19];
+const COOLING: [f32; N] = [0., 5.8, 12., 19., 27., 36., 46., 58.];
+const DRYING: [f32; N] = [0.025, 0.02, 0.065, 0.11, 0.14, 0.17, 0.20, 0.27];
+
+fn elevation(i: usize) -> f32 {
+    RELIEF[i] as f32 * 25.
+}
+
+fn slope_wind(i: usize, r: Row, u: f32, v: f32) -> f32 {
+    let [w, e, n, s] = neighbours(i).map(elevation);
+    (0.5 * (u * (e - w) / r.dx + v * (n - s) / DY)).clamp(-0.2, 0.2)
+}
+
+// Cosine of solar zenith angle at each longitude, before latitude and
+// declination corrections. Clock seconds are UTC, noon at Greenwich.
+fn hour_angles(step: i64) -> [f32; WIDTH] {
+    let phase = step.rem_euclid(48) as f32 / 48.;
+    std::array::from_fn(|x| (TAU * ((x as f32 + 0.5) / WIDTH as f32 + phase)).cos())
+}
+
+fn daylight(r: Row, declination: (f32, f32), hour: f32) -> f32 {
+    (r.sin * declination.0 + r.cos * declination.1 * hour).max(0.)
+}
 
 struct Run {
     cells: Vec<Cell>,
@@ -447,13 +442,14 @@ impl Run {
             let r = rows[i / WIDTH];
             let f = forcing[0][i];
             c.height = f.height;
+            c.surface = f.surface;
             c.layers = std::array::from_fn(|j| {
-                let temperature = r.temperature - [0., 16., 36.][j];
-                let rh = r.humidity(LAND[i] as f32 / 255.) - [0., 0.09, 0.13][j] + f.humidity;
+                let temperature = r.temperature + 5. - COOLING[j] + f.surface;
+                let rh = r.humidity(LAND[i] as f32 / 255.) - DRYING[j] + f.humidity;
                 let mut layer = Layer {
                     temperature,
                     vapour: rh.clamp(0.15, 1.06) * saturation(temperature, PRESSURE[j]),
-                    liquid: 0.,
+                    ..Layer::default()
                 };
                 layer.adjust(PRESSURE[j], SPREAD[j]);
                 layer
@@ -464,6 +460,7 @@ impl Run {
             let r = rows[i / WIDTH];
             let [w, e, n, s] = neighbours(i).map(|k| cells[k].height);
             let factor = 0.5 * GRAVITY * r.coriolis / (r.coriolis.powi(2) + 0.00005_f32.powi(2));
+            cells[i].shear = initial_shear(&cells, i, r);
             cells[i].east = r.jet - factor * (n - s) / DY;
             cells[i].north = factor * (e - w) / r.dx;
         }
@@ -478,10 +475,12 @@ impl Run {
 
     fn advance(&mut self) {
         let rows = rows(self.step);
+        let sun = (0.4091 * season_at(self.step as f64 * STEP / 86400.)).sin_cos();
+        let hours = hour_angles(self.step);
         let phase = self.step.rem_euclid(FORCING_STEPS) as f32 / FORCING_STEPS as f32;
         // Semi-Lagrangian transport. Update thickness from horizontal convergence
         // before taking its pressure gradient (forward-backward gravity wave step).
-        for (i, dst) in self.work.iter_mut().enumerate() {
+        let advance_column = |i: usize, dst: &mut Cell| {
             let r = rows[i / WIDTH];
             let src = &self.cells[i];
             let [w, e, n, s] = neighbours(i).map(|k| &self.cells[k]);
@@ -497,41 +496,106 @@ impl Run {
             dst.east = stencil.sample(cells.map(|c| c.east));
             dst.north = stencil.sample(cells.map(|c| c.north));
             let height = stencil.sample(cells.map(|c| c.height));
-            let [du, dv] = shear(&self.cells, i, r);
+            let [du, dv] = src.shear;
             let (a, b) = (self.forcing[0][i], self.forcing[1][i]);
             let pressure = mix(a.height, b.height, phase);
             let humidity = mix(a.humidity, b.humidity, phase);
             let lapse = mix(a.lapse, b.lapse, phase);
             let ascent = mix(a.ascent, b.ascent, phase).clamp(-1., 1.5);
-            dst.height = height + DT * DEPTH * convergence + 0.14 * (pressure - height);
+            // Surface heating drives a thermal low. Temperature and moisture
+            // perturbations can persist independently of imposed disturbances.
+            dst.height =
+                height + DT * DEPTH * convergence + 0.090 * (pressure - 6. * src.surface - height);
             let land = LAND[i] as f32 / 255.;
-            let local_time = TAU * ((i % WIDTH) as f32 + 0.5) / WIDTH as f32
-                + TAU * self.step.rem_euclid(48) as f32 / 48.;
-            let heating = (local_time - 0.65).cos() * land * r.cos;
-            let lift = (DT * convergence + 0.038 * ascent).clamp(-0.06, 0.06);
+            let light = daylight(r, sun, hours[i % WIDTH]);
+            let cloud = src.layers.iter().map(|l| l.optical_water()).sum::<f32>();
+            let shade = cloud / (cloud + 0.00010);
+            // Sea has greater thermal inertia. Remove a daily mean baseline
+            // because the seasonal equilibrium already includes insolation.
+            let net = light * (1. - 0.58 * shade) - 0.30 * r.cos;
+            let target_skin = mix(a.surface, b.surface, phase) + (2.4 + 16. * land) * net;
+            dst.surface = src.surface + (target_skin - src.surface) * (0.01 + 0.19 * land);
+            let slope = slope_wind(i, r, src.east - 0.5 * du, src.north - 0.5 * dv);
+            // Warm advection across a sloping temperature boundary lifts air.
+            // Estimate the temperature change (K per step) near 850 hPa.
+            let warm_advection = -0.5
+                * DT
+                * ((src.east - 0.41 * du) * (e.layers[1].temperature - w.layers[1].temperature)
+                    / r.dx
+                    + (src.north - 0.41 * dv)
+                        * (n.layers[1].temperature - s.layers[1].temperature)
+                        / DY);
+            // Convergence below with outflow aloft produces ascent even
+            // when the column-mean wind has no horizontal divergence.
+            let differential =
+                0.5 * ((e.shear[0] - w.shear[0]) / r.dx + (n.shear[1] - s.shear[1]) / DY);
+            let uplift = (DT * (convergence + 0.16 * differential)
+                + 0.023 * ascent
+                + 0.36 * slope
+                + 0.020 * warm_advection.clamp(-1., 1.))
+            .clamp(-0.07, 0.07);
             let mut warming = 0.;
             for (j, layer) in dst.layers.iter_mut().enumerate() {
                 let offset = LEVEL[j];
                 *layer = departure(src.east + du * offset, src.north + dv * offset)
                     .layer(&self.cells, j);
-                let t = r.temperature - [0., 16., 36.][j] + heating * [6., 2., 0.][j]
-                    - lapse * [0., 1., 1.4][j];
-                // Relax towards the seasonal profile. Convergence lifts and cools
-                // the column. The bottom layer exchanges moisture with the surface.
-                layer.temperature += (t - layer.temperature) * 0.075 - lift * [10., 22., 28.][j];
-                let rh = r.humidity(land) - [0., 0.09, 0.13][j]
+                let coupling = [1., 0.61, 0.32, 0.16, 0.08, 0., 0., 0.][j];
+                let t = r.temperature + 5. - COOLING[j] + dst.surface * coupling
+                    - (lapse - 6.0 * r.sin.powi(8)) * (1. - coupling);
+                let cooling = [7., 12., 16., 20., 23., 22., 17., 10.][j];
+                layer.temperature +=
+                    (t - layer.temperature) * (0.049 + 0.10 * coupling) - uplift * cooling;
+                // The sea replenishes low-level vapour. Free-tropospheric
+                // humidity relaxes more slowly, retaining transported plumes.
+                let rh = r.humidity(land) - DRYING[j]
                     + humidity
-                    + [0., 0.12, 0.25][j] * ascent
-                    + [0., 0.024, 0.024][j] * lapse.min(0.)
-                    + [0., 0.024, 0.066][j] * (1. - 0.65 * land);
-                let target = saturation(t, PRESSURE[j]) * rh.clamp(0.15, 1.12);
-                layer.vapour +=
-                    (target - layer.vapour) * ([0.100, 0.080, 0.065][j] + ascent.abs() * 0.22);
-                warming += layer.adjust(PRESSURE[j], SPREAD[j]);
-                layer.liquid -= 0.35 * (layer.liquid - 0.00002).max(0.);
+                    + ascent * (0.032 + 0.17 * (1. - coupling))
+                    + 0.020 * lapse.min(0.) * (1. - coupling)
+                    + 0.011 * (1. - land) * coupling * dst.surface;
+                let target = saturation(t, PRESSURE[j]) * rh.clamp(0.13, 1.10);
+                layer.vapour += (target - layer.vapour)
+                    * (0.046 + coupling * (0.10 - 0.035 * land) + ascent.abs() * 0.13);
             }
-            // Hypsometric thickness response to latent heating in three 100 hPa slabs.
-            dst.height += (287. / GRAVITY) * (880.0_f32 / 420.).ln() * warming / 3.;
+            overturn(&mut dst.layers, 2.1 * uplift);
+            for (j, layer) in dst.layers.iter_mut().enumerate() {
+                warming += layer.adjust(PRESSURE[j], SPREAD[j]);
+            }
+            let before = dst.layers.iter().map(|l| l.temperature).sum::<f32>();
+            precipitate(&mut dst.layers);
+            warming += dst.layers.iter().map(|l| l.temperature).sum::<f32>() - before;
+            // Net latent heating changes the column thickness.
+            dst.height += (287. / GRAVITY) * (950.0_f32 / 250.).ln() * warming / N as f32;
+            // Damp two-cell waves in the centred pressure/divergence pair.
+            let transported = |k: usize| {
+                let advected = stencil.sample(cells.map(|c| c.shear[k]));
+                let mean = (w.shear[k] + e.shear[k] + n.shear[k] + s.shear[k]) * 0.25;
+                mix(advected, mean, 0.22 + 0.22 * r.sin.powi(4))
+            };
+            dst.shear = [transported(0), transported(1)];
+        };
+        // Adjacent output cells are independent until the pressure update.
+        // Leave CPU capacity for the UI, satellite calculations and GPU driver.
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::scope(|scope| {
+            let count = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4);
+            let block = CELLS.div_ceil(count);
+            let mut chunks = self.work.chunks_mut(block);
+            let first = chunks.next().unwrap();
+            let update = move |index: usize, chunk: &mut [Cell]| {
+                for (offset, dst) in chunk.iter_mut().enumerate() {
+                    advance_column(index * block + offset, dst);
+                }
+            };
+            for (index, chunk) in chunks.enumerate() {
+                scope.spawn(move || update(index + 1, chunk));
+            }
+            update(0, first);
+        });
+        #[cfg(target_arch = "wasm32")]
+        for (i, dst) in self.work.iter_mut().enumerate() {
+            advance_column(i, dst);
         }
         for (i, dst) in self.cells.iter_mut().enumerate() {
             let r = rows[i / WIDTH];
@@ -542,6 +606,16 @@ impl Run {
             let (sin, cos) = (r.coriolis * DT).sin_cos();
             let drag = 0.958 - 0.016 * LAND[i] as f32 / 255.;
             *dst = c;
+            // Use the newly updated temperature field for a forward-backward
+            // gravity wave step. Split the upper-minus-lower pressure impulse
+            // around the Coriolis rotation, then damp the vertical shear.
+            let [gx, gy] = thermal_gradient(&self.work, i, r);
+            let su = c.shear[0] - 0.5 * DT * gx;
+            let sv = c.shear[1] - 0.5 * DT * gy;
+            dst.shear = [
+                (0.94 * (su * cos + sv * sin - 0.5 * DT * gx)).clamp(-32., 32.),
+                (0.94 * (sv * cos - su * sin - 0.5 * DT * gy)).clamp(-32., 32.),
+            ];
             dst.east = r.jet + drag * (u * cos + v * sin);
             dst.north = drag * (v * cos - u * sin);
         }
@@ -554,10 +628,10 @@ impl Run {
 }
 
 // Two vec4s per grid point for interpolation and GPU upload.
-// East and north velocity (m/s), height perturbation (m), total water path
+// East and north velocity (m/s), height perturbation (m), liquid-equivalent optical water path
 // (kg/m²), low and high water paths, low cloud breakup and convective weight.
-// Each of the three layers represents 100 hPa. For interpolation we store
-// the fourth root of total water path and weight layer fractions by that
+// Each of the eight layers represents 100 hPa. For interpolation we store
+// the fourth root of liquid-equivalent optical water path and weight layer fractions by that
 // same root. This tapers the bank smoothly where it meets a dry cell,
 // without changing the mass in the solver. Decode in air and generated_clouds.wgsl.
 pub type Column = [f32; 8];
@@ -565,33 +639,41 @@ pub type Field = Arc<Vec<Column>>;
 
 fn column(cells: &[Cell], i: usize, r: Row) -> Column {
     let c = &cells[i];
-    let [du, dv] = shear(cells, i, r);
+    let [du, dv] = c.shear;
     let mut moment = 0.;
     let mut deficit = 1.0_f32;
     let mut water = 0.;
+    let mut low = 0.;
+    let mut high = 0.;
     for (j, (layer, pressure)) in c.layers.iter().zip(PRESSURE).enumerate() {
         deficit = deficit.min(1. - layer.vapour / saturation(layer.temperature, pressure));
-        let mass = layer.liquid * 10000. / GRAVITY;
+        let mass = layer.optical_water() * 10000. / GRAVITY;
+        if j < 2 {
+            low += mass;
+        } else if j >= 5 {
+            high += mass;
+        }
         water += mass;
         moment += mass * LEVEL[j];
     }
     // A small clear-sky weight avoids an abrupt turn as the last drops evaporate.
     let level = moment / (water + 0.005);
     let root = water.sqrt().sqrt();
-    let layer_weight = 10000. / GRAVITY * root / water.max(1e-12);
-    let [bottom, middle, top] = c.layers;
-    let [w, e, n, s] = neighbours(i).map(|k| cells[k]);
+    let layer_weight = root / water.max(1e-12);
+    let [bottom, middle] = [c.layers[0], c.layers[3]];
+    let [w, e, n, s] = neighbours(i).map(|k| &cells[k]);
     let convergence = 0.5 * ((w.east - e.east) / r.dx + (s.north - n.north) / DY);
     let lapse = bottom.temperature - middle.temperature;
-    let instability = ((lapse - 13.) / 6. + 0.12 * r.tropical + convergence * 14000.).clamp(0., 1.);
-    let front = (0.85 * r.storm + 0.23 * du.hypot(dv) / 18. + convergence * 10000.).clamp(0., 1.);
+    let instability =
+        ((lapse - 15.5) / 5. + 0.14 * r.tropical + convergence * 14000.).clamp(0., 1.);
+    let front = (0.40 * r.storm + 0.62 * du.hypot(dv) / 24. + convergence * 10000.).clamp(0., 1.);
     [
         c.east + level * du,
         c.north + level * dv,
         c.height,
         root,
-        bottom.liquid * layer_weight,
-        top.liquid * layer_weight,
+        low * layer_weight,
+        high * layer_weight,
         (instability * 1.15 + 2.6 * deficit.max(0.) - 0.12 - 0.20 * front).clamp(0., 1.),
         (instability * 1.55 - front * 1.35).clamp(0., 1.),
     ]
@@ -703,9 +785,12 @@ mod tests {
                 temperature: 20.,
                 vapour,
                 liquid,
+                ..Layer::default()
             };
             l.adjust(1000., 0.);
-            assert!(l.vapour >= 0. && l.liquid >= 0.);
+            assert!(
+                l.vapour >= 0. && l.liquid >= 0. && l.ice >= 0. && l.rain >= 0. && l.snow >= 0.
+            );
             assert!((l.liquid + l.vapour - vapour - liquid).abs() < 1e-8);
             assert!((l.temperature + 2490. * (l.vapour - vapour) - 20.).abs() < 1e-5);
             if vapour > q {
@@ -714,6 +799,55 @@ mod tests {
                 assert!(l.temperature < 20. && l.liquid == 0.);
             }
         }
+    }
+
+    #[test]
+    fn solar_heating_follows_utc_longitude_and_season() {
+        let equator = Row::new(HEIGHT / 2, 0.);
+        let north = Row::new(HEIGHT / 8, 1.);
+        let noon = hour_angles(24);
+        let midnight = hour_angles(0);
+        let equinox = (0., 1.);
+        assert!(daylight(equator, equinox, noon[WIDTH / 2]) > 0.99);
+        assert_eq!(daylight(equator, equinox, midnight[WIDTH / 2]), 0.);
+        assert!(daylight(equator, equinox, midnight[0]) > 0.99);
+        assert!(
+            daylight(north, 0.4091_f32.sin_cos(), noon[WIDTH / 2])
+                > daylight(north, (-0.4091_f32).sin_cos(), noon[WIDTH / 2])
+        );
+    }
+
+    #[test]
+    fn flow_reverses_lift_at_the_andes() {
+        let y = (110.0 / 180. * HEIGHT as f32) as usize;
+        let x = (110.0 / 360. * WIDTH as f32) as usize;
+        let i = y * WIDTH + x;
+        let r = Row::new(y, 0.);
+        assert!(elevation(i + 1) > elevation(i - 1) + 1000.);
+        let rise = slope_wind(i, r, 8., 0.);
+        assert!(rise > 0.);
+        assert_eq!(slope_wind(i, r, -8., 0.), -rise);
+        assert_eq!(slope_wind(i, r, 0., 0.), 0.);
+    }
+
+    #[test]
+    fn temperature_contrast_develops_shear_without_a_prescribed_storm() {
+        let mut run = Run::new(0);
+        let i = CELLS / 4 + WIDTH / 2;
+        for f in &mut run.forcing {
+            f.fill(Forcing::default());
+        }
+        let mut state = run.cells[i];
+        state.shear = [0.; 2];
+        state.east = 0.;
+        state.north = 0.;
+        run.cells.fill(state);
+        for layer in &mut run.cells[i + 1].layers {
+            layer.temperature += 4.;
+        }
+        run.advance();
+        assert!(run.cells[i].shear[0] < -1.);
+        assert!(run.cells[i].shear[1] > 0.);
     }
 
     #[test]
@@ -726,6 +860,9 @@ mod tests {
                 assert!(c.east.hypot(c.north) < 100.);
                 assert!(c.layers.iter().all(|l| l.vapour >= 0.
                     && l.liquid >= 0.
+                    && l.ice >= 0.
+                    && l.rain >= 0.
+                    && l.snow >= 0.
                     && (-110.0..60.0).contains(&l.temperature)));
             }
         }
@@ -765,9 +902,10 @@ mod tests {
         let r = rows(0)[i / WIDTH];
         cells[i - WIDTH].layers[1].temperature = -5.;
         cells[i + WIDTH].layers[1].temperature = 5.;
+        cells[i].shear = initial_shear(&cells, i, r);
         cells[i].layers[0].liquid = 0.0001;
         let low = column(&cells, i, r);
-        cells[i].layers.swap(0, 2);
+        cells[i].layers.swap(0, N - 1);
         let high = column(&cells, i, r);
         assert!(low[0] < 0. && high[0] > 0.);
         assert_eq!(low[3], high[3]);

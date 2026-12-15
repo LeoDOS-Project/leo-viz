@@ -629,40 +629,45 @@ the average loss of the direct vertical beam, using the current atmosphere
 across the whole strip. It leaves the image preview and capture scheduling
 unchanged.
 
-The CPU advances rotating shallow-water perturbations around a prescribed
-zonal flow at 30-minute intervals on a 192 × 96 grid. Large-scale pressure
-and humidity forcing evolves with time. Moving low-pressure systems bend
-fronts around their centres and bring drier air in behind them. Near the
-equator a seasonal belt of convergence favours convection. Tropical
-disturbances weaken over land and in dry air. These systems follow synthetic
-tracks determined by the Clock.
+The CPU advances a rotating shallow-water model on a 192 × 96 grid in
+30-minute steps. It evolves a mean wind and an upper-to-lower wind
+difference. Horizontal temperature contrasts drive that difference through
+the pressure gradient. Eight equal-mass layers from 950 to 250 hPa transport
+heat and moisture at different speeds. Buoyant air exchanges moisture with
+the layer above it. Convergence, warm air moving over cold air and winds
+crossing terrain also contribute to lifting and cooling.
 
-Temperature gradients produce vertical wind shear, so the three layers
-transport moisture at different velocities. Each layer exchanges vapour and
-liquid according to saturation and an assumed spread of humidity within each
-cell. Latent heating changes the layer temperature and feeds back into the
-pressure gradient. Precipitation drains excess condensate. Land fractions
-come from the bundled Natural Earth coastline via `scripts/weather-land.py`.
-No weather downloads are required.
+Surface heating depends on latitude, season, local solar time and cloud
+shade. Land responds faster than the ocean. The bundled land fractions
+come from Natural Earth via `scripts/weather-land.py`. Mean heights come
+from [GMT Earth Relief](https://www.generic-mapping-tools.org/remote-datasets/earth-relief.html)
+using SRTM15+ v2.7 at 30 arc minutes
+([Tozer et al., 2019](https://doi.org/10.1029/2019EA000658)).
+`scripts/weather-relief.py` averages land elevations over each grid cell,
+treating the sea as zero height. The app needs no weather downloads.
+
+Each layer tracks vapour, liquid cloud water, cloud ice, rain and snow.
+Precipitation can melt, freeze or evaporate as it falls. Latent heating
+and cooling feed back into the pressure field. The model still prescribes
+a background circulation, synthetic surface conditions and moving pressure
+disturbances. Local winds determine how strongly broad cloud formations
+turn around those disturbances. Individual thunderstorms are unresolved.
+Simulated weather does not predict conditions on the selected date.
 
 The GPU interpolates along the column wind on a 768 × 384 grid (about 52 km
-at the equator). Stable marine air favours low sheets, while unstable air
-breaks them into clusters. Broad cloud bands turn around the simulated lows.
-Smaller cells follow the local wind. The renderer and satellite calculations
-use the same procedural model for detail below the grid scale. A dry column
-stays clear. Visible optical depth assumes effective particle radii of 12 µm
-in the lower two layers and 25 µm in the upper layer. The display approximates
-diffuse reflection and adds finer detail at close zoom. The model omits ice
-microphysics and does not resolve individual thunderstorms.
+at the equator). The renderer and satellite calculations use the same
+procedural model for cloud structure below the grid scale. A dry column
+stays clear. Visible optical depth assumes effective particle radii of
+12 µm for droplets and 25 µm for ice. The display approximates diffuse
+reflection and adds finer detail at close zoom.
 
-Forward playback integrates continuously. Recent frames and six-hour
+Forward playback integrates continuously. Recent frames and seven six-hour
 checkpoints support rewinding. A jump outside the cache and replay range
 initializes the atmosphere with at least two simulated days of prior forcing.
-This can produce small local differences from continuous playback. During
-a seek, a pending coverage value appears as **Coverage …**. The native app
-prepares nearby states on a background thread. The browser spreads the work
-over successive frames. Weather is synthetic and cannot predict conditions
-on the selected date.
+This can produce local differences from continuous playback. During a seek,
+a pending coverage value appears as **Coverage …**. The native app prepares
+nearby states in the background, using up to four CPU cores for independent
+columns. The browser spreads the work over successive frames.
 
 ## Pushbroom observation preview
 

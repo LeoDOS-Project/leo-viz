@@ -40,20 +40,8 @@ impl Scenario {
         let age = seconds / TURBULENCE_SECONDS;
         let epoch = age.floor() as i64;
         let seed = |e: i64| ((e as u32).wrapping_mul(0x9e3779b9) >> 22) as f32;
-        Scenario {
-            lows: [-1., 1.]
-                .into_iter()
-                .flat_map(|h| atmosphere::extratropical_lows(seconds / 86400., h))
-                .map(|l| {
-                    let (s, c) = l.lat.sin_cos();
-                    let (a, b) = l.lon.sin_cos();
-                    Circulation {
-                        axis: Vector3::new(c * b, s, c * a),
-                        scale: 2. / l.radius.powi(2),
-                        spin: l.lat.signum() * 3.2 * (l.strength * l.twist * 0.27).tanh(),
-                    }
-                })
-                .collect(),
+        let mut scenario = Scenario {
+            lows: Vec::new(),
             fields,
             fraction: seconds.rem_euclid(STEP) as f32 / STEP as f32,
             detail: [
@@ -62,6 +50,34 @@ impl Scenario {
                 seed(epoch + 1),
                 TURBULENCE_SECONDS as f32 / RADIUS,
             ],
+        };
+        scenario.lows = [-1., 1.]
+            .into_iter()
+            .flat_map(|h| atmosphere::extratropical_lows(seconds / 86400., h))
+            .map(|low| scenario.storm_circulation(low))
+            .collect();
+        scenario
+    }
+
+    fn storm_circulation(&self, low: atmosphere::Low) -> Circulation {
+        let (s, c) = low.lat.sin_cos();
+        let (a, b) = low.lon.sin_cos();
+        // Estimate vertical vorticity of the actual transport wind across
+        // the core, in a local tangent plane. A low with no cyclonic wind
+        // must not introduce a swirl. Half the curl is angular velocity.
+        let h = 0.68 * low.radius;
+        let sample = |east: f32, north: f32| self.wind(low.lon + east * h / c, low.lat + north * h);
+        let dv = sample(1., 0.)[1] - sample(-1., 0.)[1];
+        let du = sample(0., 1.)[0] - sample(0., -1.)[0];
+        let sign = low.lat.signum();
+        let rate = (sign * (dv - du) / (4. * h * RADIUS)).max(0.);
+        // Limit the deformation of older fronts. Fade both ends of a
+        // disturbance's lifetime even when two lows overlap.
+        let spin = 2.7 * (rate * 86400. / 1.65).tanh() * (1.55 * low.strength).min(1.);
+        Circulation {
+            axis: Vector3::new(c * b, s, c * a),
+            scale: 2. / low.radius.powi(2),
+            spin: sign * spin,
         }
     }
 
@@ -214,8 +230,7 @@ impl Scenario {
                 power(streak + 0.28 * patch + 0.18 * wx, 2.2),
                 0.68 * influence,
             );
-        // Use a larger effective particle radius (25 µm) aloft.
-        EXTINCTION * limit * (low * low_factor + middle * mid_factor + 0.48 * high * high_factor)
+        EXTINCTION * limit * (low * low_factor + middle * mid_factor + high * high_factor)
     }
 }
 
@@ -287,6 +302,14 @@ mod tests {
         let transmittance = |s: &Scenario| (-s.optical_depth(73.17, -2.)).exp();
         assert!((transmittance(&a) - transmittance(&b)).abs() < 0.03);
         assert_eq!(clock.scenario(-0.02).fields, before.fields);
+    }
+
+    #[test]
+    fn pressure_tracks_cannot_rotate_clouds_in_still_air() {
+        let field = std::sync::Arc::new(vec![[0.; 8]; atmosphere::CELLS]);
+        let s = Scenario::from_fields(900., [field.clone(), field]);
+        assert!(!s.lows.is_empty());
+        assert!(s.lows.iter().all(|l| l.spin == 0.));
     }
 
     #[test]
