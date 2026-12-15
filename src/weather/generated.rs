@@ -1,9 +1,9 @@
 //! The same cloud water and optical depth are sampled for the globe, map,
 //! coverage statistic and satellite footprint. No camera state enters the model.
 
+use super::atmosphere::{self, Field, HEIGHT, RADIUS, STEP, WIDTH};
 #[cfg(test)]
-use super::atmosphere::Timeline;
-use super::atmosphere::{self, Column, Field, HEIGHT, RADIUS, STEP, WIDTH};
+use super::atmosphere::{Column, Timeline};
 use nalgebra::Vector3;
 
 // Visible extinction of liquid droplets, effective radius 12 micrometres.
@@ -108,36 +108,35 @@ impl Scenario {
 
     // Follow air forward from the earlier frame and back from the later
     // frame. This is also evaluated on a 768 x 384 grid by atmosphere.wgsl.
-    pub(crate) fn air(&self, lon: f32, lat: f32) -> Column {
+    fn advect<const N: usize>(
+        &self,
+        lon: f32,
+        lat: f32,
+        sample: fn(&Field, f32, f32) -> [f32; N],
+    ) -> ([f32; 2], [f32; N]) {
         let [x, y] = Self::grid_position(lon, lat);
         let t = self.fraction;
         let [u, v] = self.velocity_at(x, y);
-        let mix = |a: f32, b: f32| a + (b - a) * t;
         let dt = STEP as f32 * (HEIGHT as f32 / std::f32::consts::PI) / RADIUS;
         let dx = u * dt / lat.cos().max(0.35);
         let dy = -v * dt;
-        let a = atmosphere::sample(&self.fields[0], x - t * dx, y - t * dy);
-        let b = atmosphere::sample(&self.fields[1], x + (1. - t) * dx, y + (1. - t) * dy);
-        let root = mix(a[3], b[3]);
-        let scale = root.powi(3);
-        [
-            u,
-            v,
-            mix(a[2], b[2]),
-            root * scale,
-            mix(a[4], b[4]) * scale,
-            mix(a[5], b[5]) * scale,
-            mix(a[6], b[6]),
-            mix(a[7], b[7]),
-            mix(a[8], b[8]),
-            mix(a[9], b[9]),
-            mix(a[10], b[10]),
-            mix(a[11], b[11]),
-            mix(a[12], b[12]),
-            mix(a[13], b[13]),
-            mix(a[14], b[14]),
-            mix(a[15], b[15]),
-        ]
+        let a = sample(&self.fields[0], x - t * dx, y - t * dy);
+        let b = sample(&self.fields[1], x + (1. - t) * dx, y + (1. - t) * dy);
+        ([u, v], std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t))
+    }
+
+    pub(crate) fn air(&self, lon: f32, lat: f32) -> [f32; 12] {
+        let (wind, mut air) = self.advect(lon, lat, atmosphere::sample);
+        air[..2].copy_from_slice(&wind);
+        let scale = air[3].powi(3);
+        for value in &mut air[3..6] {
+            *value *= scale;
+        }
+        air
+    }
+
+    pub(crate) fn water(&self, lon: f32, lat: f32) -> [f32; 4] {
+        self.advect(lon, lat, atmosphere::sample_water).1
     }
 
     // Rodrigues rotation with a smooth falloff. Mirrored in atmosphere.wgsl.

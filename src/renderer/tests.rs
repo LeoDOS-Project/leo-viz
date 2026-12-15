@@ -107,18 +107,7 @@ fn gpu_atmosphere_heatmaps_match_the_clock_and_legend() {
             for y in (4..SIZE).step_by(27) {
                 let lon = 360. * (x as f32 + 0.5) / SIZE as f32 - 180.;
                 let lat = 90. - 180. * (y as f32 + 0.5) / SIZE as f32;
-                let air = scenario.air(lon.to_radians(), lat.to_radians());
-                let value = match mode {
-                    Mode::Temperature => air[if upper { 10 } else { 8 }],
-                    Mode::Humidity => air[if upper { 11 } else { 9 }],
-                    Mode::Wind => air[0].hypot(air[1]),
-                    Mode::Precipitation => air[12] + air[13],
-                    Mode::Rain => air[12],
-                    Mode::Snow => air[13],
-                    Mode::VapourTransport => air[14].hypot(air[15]),
-                    Mode::OpticalDepth => scenario.optical_depth(lon.into(), lat.into()),
-                    Mode::Off => unreachable!(),
-                };
+                let value = heatmap.value(&scenario, lon.into(), lat.into());
                 let i = ticks[1..].partition_point(|&v| v < value).min(3);
                 let f = ((value - ticks[i]) / (ticks[i + 1] - ticks[i])).clamp(0., 1.);
                 for (j, actual) in pixel(&pixels, x, y)[..3].iter().enumerate() {
@@ -152,6 +141,17 @@ fn gpu_atmosphere_heatmaps_match_the_clock_and_legend() {
         if let Ok(dir) = std::env::var("LEO_VIZ_WEATHER_PREVIEW") {
             let path = std::path::Path::new(&dir).join(format!("{name}.png"));
             image::save_buffer(path, &pixels, SIZE, SIZE, image::ColorType::Rgba8).unwrap();
+            if heatmap.diagnostic_layer() == 3 {
+                let region = match mode {
+                    Mode::Snow => [48., 90., 42., 84.],
+                    _ => [-54., -12., 1., 43.],
+                };
+                let mut detail = map_callback(MAP_PROJECTIONS[0], region, None);
+                detail.show_atmosphere = true;
+                let zoom = harness.render(&[detail], &[0]);
+                let path = std::path::Path::new(&dir).join(format!("{name}-region.png"));
+                image::save_buffer(path, &zoom, SIZE, SIZE, image::ColorType::Rgba8).unwrap();
+            }
         }
         last = pixels;
     }

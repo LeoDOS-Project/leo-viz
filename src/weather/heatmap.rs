@@ -46,23 +46,7 @@ impl Probe {
     pub fn reading(&self, lon: f64, lat: f64) -> String {
         let map = self.heatmap;
         let mode = map.mode;
-        let value = if mode == Mode::OpticalDepth {
-            self.scenario.optical_depth(lon, lat)
-        } else {
-            let air = self
-                .scenario
-                .air(lon.to_radians() as f32, lat.to_radians() as f32);
-            match mode {
-                Mode::Temperature => air[if map.upper { 10 } else { 8 }],
-                Mode::Humidity => air[if map.upper { 11 } else { 9 }],
-                Mode::Wind => air[0].hypot(air[1]),
-                Mode::Precipitation => air[12] + air[13],
-                Mode::Rain => air[12],
-                Mode::Snow => air[13],
-                Mode::VapourTransport => air[14].hypot(air[15]),
-                Mode::Off | Mode::OpticalDepth => unreachable!(),
-            }
-        };
+        let value = map.value(&self.scenario, lon, lat);
         let precision = match mode {
             Mode::VapourTransport => 0,
             Mode::Temperature | Mode::Humidity | Mode::Wind => 1,
@@ -79,6 +63,32 @@ impl Probe {
 }
 
 impl Heatmap {
+    pub(crate) fn value(self, scenario: &super::generated::Scenario, lon: f64, lat: f64) -> f32 {
+        if self.mode == Mode::OpticalDepth {
+            return scenario.optical_depth(lon, lat);
+        }
+        let (lon, lat) = (lon.to_radians() as f32, lat.to_radians() as f32);
+        match self.mode {
+            Mode::Temperature => scenario.air(lon, lat)[if self.upper { 10 } else { 8 }],
+            Mode::Humidity => scenario.air(lon, lat)[if self.upper { 11 } else { 9 }],
+            Mode::Wind => {
+                let [u, v] = scenario.wind(lon, lat);
+                u.hypot(v)
+            }
+            Mode::Precipitation => {
+                let [rain, snow, ..] = scenario.water(lon, lat);
+                rain + snow
+            }
+            Mode::Rain => scenario.water(lon, lat)[0],
+            Mode::Snow => scenario.water(lon, lat)[1],
+            Mode::VapourTransport => {
+                let [_, _, east, north] = scenario.water(lon, lat);
+                east.hypot(north)
+            }
+            Mode::Off | Mode::OpticalDepth => unreachable!(),
+        }
+    }
+
     pub fn enabled(self) -> bool {
         self.mode != Mode::Off
     }

@@ -791,9 +791,42 @@ impl Timeline {
     }
 }
 
-pub fn sample(field: &Field, x: f32, y: f32) -> Column {
+pub fn sample(field: &Field, x: f32, y: f32) -> [f32; 12] {
     let s = Stencil::at(x, y);
     std::array::from_fn(|j| s.sample(s.indices.map(|i| field[i][j])))
+}
+
+// Rain and snow are cell averages. A cubic B-spline gives a continuous
+// gradient across cells and keeps each component within its local range.
+// Keep the signed transport components separate until after interpolation.
+pub fn sample_water(field: &Field, x: f32, y: f32) -> [f32; 4] {
+    fn weights(t: f32) -> [f32; 4] {
+        let u = 1. - t;
+        [
+            u.powi(3),
+            4. - 6. * t * t + 3. * t.powi(3),
+            4. - 6. * u * u + 3. * u.powi(3),
+            t.powi(3),
+        ]
+        .map(|w| w / 6.)
+    }
+
+    let x0 = x.floor() as i32 - 1;
+    let y0 = y.floor() as i32 - 1;
+    let wx = weights(x - x.floor());
+    let wy = weights(y - y.floor());
+    let mut result = [0.; 4];
+    for (j, v) in wy.into_iter().enumerate() {
+        let row = (y0 + j as i32).clamp(0, HEIGHT as i32 - 1) as usize * WIDTH;
+        for (i, u) in wx.into_iter().enumerate() {
+            let col = (x0 + i as i32).rem_euclid(WIDTH as i32) as usize;
+            let water = &field[row + col][12..];
+            for (value, sample) in result.iter_mut().zip(water) {
+                *value += (u * v) * sample;
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -821,6 +854,59 @@ mod tests {
                 assert!(l.temperature > 20. && l.liquid > 0.);
             } else {
                 assert!(l.temperature < 20. && l.liquid == 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn water_reconstruction_is_smooth_across_grid_lines_and_the_dateline() {
+        let mut cells = vec![Column::default(); CELLS];
+        for row in cells.chunks_exact_mut(WIDTH) {
+            row[0][12] = 1.;
+            row[WIDTH - 1][13] = 1.;
+            row[0][14] = -20.;
+            row[WIDTH - 1][14] = 20.;
+        }
+        let field = Arc::new(cells);
+        let sample = |x| sample_water(&field, x, 20.25);
+        assert_eq!(sample(-0.5), sample(WIDTH as f32 - 0.5));
+        assert!(sample(-0.5)[2].abs() < 1e-5);
+        assert_eq!(sample(2.), [0.; 4]);
+        let h = 0.001;
+        let left = (sample(0.)[0] - sample(-h)[0]) / h;
+        let right = (sample(h)[0] - sample(0.)[0]) / h;
+        assert!((left - right).abs() < 0.01);
+        // An isolated column's contribution stays nonnegative and sums
+        // to one on a shifted grid, even when it straddles the dateline.
+        for i in 0..32 {
+            let offset = i as f32 / 32.;
+            let mut total = [0.; 2];
+            for j in -3..=1 {
+                let v = sample(j as f32 + offset);
+                for k in 0..2 {
+                    assert!((0.0..=1.0).contains(&v[k]));
+                    total[k] += v[k];
+                }
+            }
+            assert!(total.iter().all(|v| (v - 1.).abs() < 1e-5));
+        }
+    }
+
+    #[test]
+    fn water_reconstruction_clamps_poles_and_preserves_a_linear_gradient() {
+        let mut cells = vec![Column::default(); CELLS];
+        for (i, cell) in cells.iter_mut().enumerate() {
+            cell[12] = 2.;
+            cell[15] = (i / WIDTH) as f32;
+        }
+        let field = Arc::new(cells);
+        for y in [-0.5, 0., 4.25, 16.9, HEIGHT as f32 - 0.5] {
+            let [rain, snow, _, north] = sample_water(&field, -0.75, y);
+            assert!((rain - 2.).abs() < 1e-5 && snow == 0.);
+            if (1.0..HEIGHT as f32 - 2.).contains(&y) {
+                assert!((north - y).abs() < 1e-5);
+            } else {
+                assert!((north - y.clamp(0., HEIGHT as f32 - 1.)).abs() < 0.2);
             }
         }
     }

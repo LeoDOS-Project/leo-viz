@@ -648,6 +648,9 @@ estimate. Larger values mean less direct light passes through. This mode
 replaces the white cloud overlay while preserving the cloud cover setting.
 Only optical depth includes fine procedural cloud detail. The other fields
 interpolate the 192 × 96 simulation grid, so individual showers are unresolved.
+For precipitation and vapour transport, the map and hover readings use a
+cubic B-spline over 4 × 4 neighbouring cells. This smooths grid edges and
+can soften narrow peaks. The solver retains the original cell values.
 
 Every five simulated minutes, **Coverage** counts how many of 4,050 equal-area
 samples have a visible optical depth of at least 0.3. This threshold is a

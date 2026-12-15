@@ -19,6 +19,29 @@ fn sample_frame(p: vec2f, frame: i32, layer: i32) -> vec4f {
     return mix(mix(frames[4*(j+a)+layer], frames[4*(j+b)+layer], f.x), mix(frames[4*(k+a)+layer], frames[4*(k+b)+layer], f.x), f.y);
 }
 
+// Same nonnegative cubic B-spline as atmosphere::sample_water.
+fn weights(t: f32) -> vec4f {
+    let u = 1.0-t;
+    return vec4f(u*u*u, 4.0-6.0*t*t+3.0*t*t*t, 4.0-6.0*u*u+3.0*u*u*u, t*t*t)/6.0;
+}
+
+fn sample_water(p: vec2f, frame: i32) -> vec4f {
+    let w = i32(params.grid.x);
+    let h = w/2;
+    let start = vec2i(floor(p))-1;
+    let wx = weights(fract(p.x));
+    let wy = weights(fract(p.y));
+    var result = vec4f(0.0);
+    for (var j = 0; j < 4; j++) {
+        let row = (clamp(start.y+j, 0, h-1) + frame*h)*w;
+        for (var i = 0; i < 4; i++) {
+            let col = (start.x+i+w) % w;
+            result += (wx[i]*wy[j])*frames[4*(row+col)+3];
+        }
+    }
+    return result;
+}
+
 // Differential rotation of broad formations, mirrored in Scenario::circulation.
 fn circulation(uv: vec2f) -> vec4f {
     let lon = (uv.x-0.5)*6.283185307;
@@ -53,6 +76,11 @@ fn interpolate(@builtin(global_invocation_id) id: vec3u) {
     textureStore(field, vec2i(id.xy), 1, layers);
     textureStore(field, vec2i(id.xy), 2, circulation(uv));
     let layer = i32(params.display.x);
-    let diagnostics = mix(sample_frame(p-t*d,0,layer), sample_frame(p+(1.0-t)*d,1,layer),t);
+    var diagnostics: vec4f;
+    if layer == 3 {
+        diagnostics = mix(sample_water(p-t*d,0), sample_water(p+(1.0-t)*d,1),t);
+    } else {
+        diagnostics = mix(sample_frame(p-t*d,0,layer), sample_frame(p+(1.0-t)*d,1,layer),t);
+    }
     textureStore(field, vec2i(id.xy), 3, diagnostics);
 }
