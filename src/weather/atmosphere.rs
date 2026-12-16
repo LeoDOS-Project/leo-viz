@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-pub const WIDTH: usize = 192;
+pub const WIDTH: usize = 288;
 pub const HEIGHT: usize = WIDTH / 2;
 pub const CELLS: usize = WIDTH * HEIGHT;
 pub const STEP: f64 = 1800.;
@@ -27,8 +27,8 @@ const LAND: &[u8; CELLS] = include_bytes!("land.bin"); // scripts/weather-land.p
 const FORCING_STEPS: i64 = 12;
 const WARMUP: i64 = 96; // two days of forcing before publishing a cold start
 const MAX_REPLAY: i64 = 144; // three days, including warm-up
-                             // Full states are about 4 MB with eight moist levels. Keep a day and a
-                             // half of six-hour checkpoints, plus one day of compact rendering frames.
+
+// Keep a day and a half of six-hour checkpoints and a day of rendering frames.
 const CHECKPOINTS: usize = 7;
 const FRAMES: usize = 48;
 
@@ -349,9 +349,13 @@ fn forcing(step: i64) -> Vec<Forcing> {
             let marine = (1. - land) * bell((r.sin.abs() - 0.39) / 0.24);
             // Maritime air near the eastern margins of ocean basins is
             // more likely to remain capped by a stable layer.
-            let east_land = [3, 6, 9, 12]
-                .into_iter()
-                .map(|dx| LAND[y * WIDTH + (x + dx) % WIDTH] as f32)
+            // Keep the original 22.5° reach as grid spacing changes.
+            let east_land = (1..=4)
+                .map(|n| {
+                    let dx = n as f32 * WIDTH as f32 / 64.;
+                    let at = |i| LAND[y * WIDTH + (x + i) % WIDTH] as f32;
+                    mix(at(dx as usize), at(dx as usize + 1), dx.fract())
+                })
                 .sum::<f32>()
                 / (4. * 255.);
             let inversion = marine * (0.30 + 0.92 * east_land + 0.9 * broad).clamp(0., 1.);

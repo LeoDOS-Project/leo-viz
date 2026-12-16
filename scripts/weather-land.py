@@ -13,7 +13,7 @@ offsets = [x for x, in struct.iter_unpack("<Q", base64.b64decode(network["offset
 
 # Scan south along each meridian starting in the Arctic Ocean. Coastlines
 # are split at the antimeridian and inland lakes are excluded by the source.
-width, height, samples = 192, 96, 8
+width, height, samples = 288, 144, 8
 cuts = [[] for _ in range(width * samples)]
 for start, end in zip(offsets, offsets[1:]):
     for (x, y), (u, v) in zip(points[start:end-1], points[start+1:end]):

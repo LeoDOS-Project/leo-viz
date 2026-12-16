@@ -107,7 +107,7 @@ impl Scenario {
     }
 
     // Follow air forward from the earlier frame and back from the later
-    // frame. This is also evaluated on a 768 x 384 grid by atmosphere.wgsl.
+    // frame. This is also evaluated on a 1152 x 576 grid by atmosphere.wgsl.
     fn advect<const N: usize>(
         &self,
         lon: f32,

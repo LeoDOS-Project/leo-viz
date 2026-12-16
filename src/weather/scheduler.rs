@@ -26,7 +26,10 @@ impl Worker {
                     // Coalesce scrubbing and interrupt long seeks between solver steps.
                     'request: loop {
                         let reverse = previous.is_some_and(|p| target < p);
-                        for offset in [0, 1, 2] {
+                        // At one simulated day per second, a step lasts just 21 ms.
+                        // Buffer 125 ms of playback across the more expensive
+                        // six-hour forcing updates. A new request interrupts this loop.
+                        for offset in 0..=6 {
                             let step = if reverse {
                                 target - offset
                             } else {

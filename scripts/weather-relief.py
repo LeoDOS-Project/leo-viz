@@ -22,8 +22,8 @@ with h5py.File(sys.argv[1]) as source:
     assert z.shape == (360, 720) and lat[0] == -89.75 and lon[0] == -179.75
     height = np.maximum(0, z[:] * z.attrs["scale_factor"])
 
-rows = weights(len(lat), 96) * np.cos(np.radians(lat))
-columns = weights(len(lon), 192)
+rows = weights(len(lat), 144) * np.cos(np.radians(lat))
+columns = weights(len(lon), 288)
 mean = (rows @ height @ columns.T) / (rows.sum(1)[:, None] * columns.sum(1))
 # Store from north to south in units of 25 metres.
 path = Path(__file__).resolve().parents[1] / "src/weather/relief.bin"

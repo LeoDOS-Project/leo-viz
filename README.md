@@ -647,7 +647,7 @@ magnitude. The map can reveal long corridors of moisture feeding storms.
 estimate. Larger values mean less direct light passes through. This mode
 replaces the white cloud overlay while preserving the cloud cover setting.
 Only optical depth includes fine procedural cloud detail. The other fields
-interpolate the 192 × 96 simulation grid, so individual showers are unresolved.
+interpolate the 288 × 144 simulation grid, so individual showers are unresolved.
 For precipitation and vapour transport, the map and hover readings use a
 cubic B-spline over 4 × 4 neighbouring cells. This smooths grid edges and
 can soften narrow peaks. The solver retains the original cell values.
@@ -682,7 +682,7 @@ the horizon and at cloud edges. It assumes a Lambertian surface and omits
 diffuse light, terrain shadows and sensor response. This diagnostic leaves
 the image preview, capture scheduling and geometric coverage unchanged.
 
-The CPU advances a rotating shallow-water model on a 192 × 96 grid in
+The CPU advances a rotating shallow-water model on a 288 × 144 grid in
 30-minute steps. It evolves a mean wind and an upper-to-lower wind
 difference. Horizontal temperature contrasts drive that difference through
 the pressure gradient. Eight equal-mass layers from 950 to 250 hPa transport
@@ -707,7 +707,7 @@ disturbances. Local winds determine how strongly broad cloud formations
 turn around those disturbances. Individual thunderstorms are unresolved.
 Simulated weather does not predict conditions on the selected date.
 
-The GPU interpolates along the column wind on a 768 × 384 grid (about 52 km
+The GPU interpolates along the column wind on a 1152 × 576 grid (about 35 km
 at the equator). The renderer and satellite calculations use the same
 procedural model for cloud structure below the grid scale. A dry column
 stays clear. Visible optical depth assumes effective particle radii of
