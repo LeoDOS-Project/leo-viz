@@ -37,7 +37,7 @@ fn map_callback(
         projection,
         bounds,
         detail,
-        false,
+        None,
     )
 }
 
@@ -53,7 +53,7 @@ fn gpu_atmosphere_heatmaps_match_the_clock_and_legend() {
     use crate::weather::heatmap::{Heatmap, Mode};
     let mut harness = Harness::new();
     let mut map = map_callback(MAP_PROJECTIONS[0], [-180., 180., -90., 90.], None);
-    map.show_atmosphere = true;
+    map.atmosphere_sun = Some([1., 0., 0.]);
     let scenario = Scenario::new(1_797_217_955.0);
     let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
     gpu.generated_clouds = Some(scenario.clone());
@@ -91,6 +91,7 @@ fn gpu_atmosphere_heatmaps_match_the_clock_and_legend() {
         (Mode::Humidity, false, "humidity"),
         (Mode::Humidity, true, "humidity-high"),
         (Mode::OpticalDepth, false, "optical-depth"),
+        (Mode::CloudAltitude, false, "altitude"),
         (Mode::Precipitation, false, "precipitation"),
         (Mode::Rain, false, "rain"),
         (Mode::Snow, false, "snow"),
@@ -107,7 +108,10 @@ fn gpu_atmosphere_heatmaps_match_the_clock_and_legend() {
             for y in (4..SIZE).step_by(27) {
                 let lon = 360. * (x as f32 + 0.5) / SIZE as f32 - 180.;
                 let lat = 90. - 180. * (y as f32 + 0.5) / SIZE as f32;
-                let value = heatmap.value(&scenario, lon.into(), lat.into());
+                let Some(value) = heatmap.value(&scenario, lon.into(), lat.into()) else {
+                    errors.extend(pixel(&pixels, x, y)[..3].iter().map(|&v| v as f32));
+                    continue;
+                };
                 let i = ticks[1..].partition_point(|&v| v < value).min(3);
                 let f = ((value - ticks[i]) / (ticks[i + 1] - ticks[i])).clamp(0., 1.);
                 for (j, actual) in pixel(&pixels, x, y)[..3].iter().enumerate() {
@@ -119,14 +123,14 @@ fn gpu_atmosphere_heatmaps_match_the_clock_and_legend() {
         }
         let mean = errors.iter().sum::<f32>() / errors.len() as f32;
         // The procedural cloud field also samples displaced moisture on the GPU.
-        let tolerance = if mode == Mode::OpticalDepth { 5. } else { 2. };
+        let tolerance = if matches!(mode, Mode::OpticalDepth | Mode::CloudAltitude) { 5. } else { 2. };
         assert!(mean < tolerance, "{name} mean error {mean}");
         let pixels = harness.render(std::slice::from_ref(&globe), &[0]);
         assert!(pixels != last);
-        if matches!(mode, Mode::OpticalDepth | Mode::Precipitation) {
+        if matches!(mode, Mode::OpticalDepth | Mode::CloudAltitude | Mode::Precipitation) {
             harness.resources.get_mut::<GpuResources>().unwrap().draw_clouds = true;
             let with_clouds = harness.render(std::slice::from_ref(&globe), &[0]);
-            if mode == Mode::OpticalDepth {
+            if matches!(mode, Mode::OpticalDepth | Mode::CloudAltitude) {
                 assert!(pixels == with_clouds);
             } else {
                 assert!(pixels != with_clouds);
@@ -147,7 +151,7 @@ fn gpu_atmosphere_heatmaps_match_the_clock_and_legend() {
                     _ => [-54., -12., 1., 43.],
                 };
                 let mut detail = map_callback(MAP_PROJECTIONS[0], region, None);
-                detail.show_atmosphere = true;
+                detail.atmosphere_sun = Some([1., 0., 0.]);
                 let zoom = harness.render(&[detail], &[0]);
                 let path = std::path::Path::new(&dir).join(format!("{name}-region.png"));
                 image::save_buffer(path, &zoom, SIZE, SIZE, image::ColorType::Rgba8).unwrap();
@@ -169,7 +173,7 @@ fn gpu_generated_clouds_match_the_footprint_field_after_a_week() {
     let mut harness = Harness::new();
     let [west, east, south, north] = [-90.0, 30.0, 0.0, 65.0];
     let mut map = map_callback(MAP_PROJECTIONS[0], [west, east, south, north], None);
-    map.show_atmosphere = true;
+    map.atmosphere_sun = Some([1., 0., 0.]);
     let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
     gpu.map_texture_view = Some(upload_rgb_texture(
         &harness.device,
@@ -244,7 +248,7 @@ fn gpu_clouds_resolve_smaller_formations_at_close_zoom() {
         [lon - 0.09, lon + 0.09, 33.91, 34.09],
         None,
     );
-    map.show_atmosphere = true;
+    map.atmosphere_sun = Some([1., 0., 0.]);
     let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
     gpu.map_texture_view = Some(upload_rgb_texture(
         &harness.device,
@@ -261,6 +265,108 @@ fn gpu_clouds_resolve_smaller_formations_at_close_zoom() {
         .filter(|&(x, y)| pixel(&frame, x, y)[0].abs_diff(pixel(&frame, x + 8, y)[0]) > 2)
         .count();
     assert!(changes > 300, "{changes}");
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter and Earth terrain"]
+fn gpu_cloud_shadows_follow_the_sun_on_map_and_globe() {
+    let mut harness = Harness::new();
+    let terrain = image::open(crate::texture::asset_path("textures/earth/earth_4k.jpg"))
+        .unwrap()
+        .into_rgb8();
+    let gpu = harness.resources.get_mut::<GpuResources>().unwrap();
+    let upload = || {
+        upload_rgb_texture(
+            &harness.device,
+            &harness.queue,
+            terrain.width(),
+            terrain.height(),
+            terrain.as_raw(),
+        )
+    };
+    gpu.map_texture_view = Some(upload());
+    gpu.textures.insert(key(), upload());
+    gpu.generated_clouds = Some(Scenario::new(1_797_217_955.0));
+
+    // Hold the cloud field fixed and change only the direction of illumination.
+    let mut map = map_callback(MAP_PROJECTIONS[0], [-55.375, -53.375, -1.625, 0.375], None);
+    let direction = |lon: f32| {
+        let (s, c) = lon.to_radians().sin_cos();
+        [c, 0., -s]
+    };
+    let save = |name: &str, pixels: &[u8]| {
+        if let Ok(dir) = std::env::var("LEO_VIZ_WEATHER_PREVIEW") {
+            let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+            image::save_buffer(path, pixels, SIZE, SIZE, image::ColorType::Rgba8).unwrap();
+        }
+    };
+    let mut draw = |shadows: bool, lon: f32| {
+        harness
+            .resources
+            .get_mut::<GpuResources>()
+            .unwrap()
+            .cloud_shadows = shadows;
+        map.atmosphere_sun = Some(direction(lon));
+        harness.render(std::slice::from_ref(&map), &[0])
+    };
+    let plain = draw(false, 15.);
+    let east = draw(true, 15.);
+    let west = draw(true, -124.);
+    assert!(draw(true, 125.) == plain);
+    assert!(draw(true, 15.) == east);
+    assert!(draw(false, 15.) == plain);
+    assert!(east.iter().zip(&plain).all(|(a, b)| a <= b));
+    let changed = east
+        .iter()
+        .zip(&west)
+        .filter(|(a, b)| a.abs_diff(**b) > 5)
+        .count();
+    assert!(changed > 10_000, "{changed} changed components");
+    save("region-off", &plain);
+    save("region-east", &east);
+    save("region-west", &west);
+
+    let rotation = lat_lon_to_matrix(0., -54.375_f64.to_radians());
+    let mut globe = callback("shadows", &rotation, &bounds(3, 0, 0, 8, 8));
+    globe.has_detail = false;
+    globe.uniforms.flags_b[0] = 0.;
+    globe.uniforms.flags_c[3] = 1.;
+    globe.uniforms.sun_dir_flat[..3].copy_from_slice(&direction(15.));
+    let plain = harness.render(std::slice::from_ref(&globe), &[0]);
+    harness
+        .resources
+        .get_mut::<GpuResources>()
+        .unwrap()
+        .cloud_shadows = true;
+    let shaded = harness.render(std::slice::from_ref(&globe), &[0]);
+    assert!(shaded != plain);
+    save("globe-off", &plain);
+    save("globe-on", &shaded);
+    // Optional local timing includes the synchronous RGBA readback.
+    if std::env::var_os("LEO_VIZ_SHADOW_TIMING").is_some() {
+        for shadows in [false, true, true, false] {
+            harness
+                .resources
+                .get_mut::<GpuResources>()
+                .unwrap()
+                .cloud_shadows = shadows;
+            map.atmosphere_sun = Some(direction(15.));
+            for region in [true, false] {
+                let mut times = Vec::new();
+                for _ in 0..21 {
+                    let start = std::time::Instant::now();
+                    let _ = if region {
+                        harness.render(std::slice::from_ref(&map), &[0])
+                    } else {
+                        harness.render(std::slice::from_ref(&globe), &[0])
+                    };
+                    times.push(start.elapsed());
+                }
+                times.sort();
+                eprintln!("shadows {shadows} region {region} median {:?}", times[10]);
+            }
+        }
+    }
 }
 
 #[test]

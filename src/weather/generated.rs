@@ -158,10 +158,21 @@ impl Scenario {
     }
 
     pub fn optical_depth(&self, lon: f64, lat: f64) -> f32 {
+        self.cloud_properties::<false>(lon, lat).0
+    }
+
+    pub fn cloud_altitude(&self, lon: f64, lat: f64) -> Option<f32> {
+        let (depth, altitude) = self.cloud_properties::<true>(lon, lat);
+        (depth >= super::CLOUD_THRESHOLD).then_some(altitude)
+    }
+
+    // Optical depth and extinction-weighted mean altitude (km above sea level).
+    // Only the altitude probe needs the extra moment samples.
+    fn cloud_properties<const ALTITUDE: bool>(&self, lon: f64, lat: f64) -> (f32, f32) {
         let (lon, lat) = ((lon as f32).to_radians(), (lat as f32).to_radians());
         let [u, v, height, local_water, ..] = self.air(lon, lat);
         if local_water <= 0. {
-            return 0.;
+            return (0., 0.);
         }
         let (s, c) = lon.sin_cos();
         let (y, r) = lat.sin_cos();
@@ -185,12 +196,11 @@ impl Scenario {
         let cell = n(a, b, 210.);
         let wx = n(a, b, 16.);
         let wy = n(a, b, 26.);
-        let [_, _, _, water, low, high, broken, convective, ..] = self.air(
-            lon + 0.021 * wx + 0.009 * billow,
-            lat + r * (0.019 * wy + 0.006 * cell),
-        );
+        let cloud_lon = lon + 0.021 * wx + 0.009 * billow;
+        let cloud_lat = lat + r * (0.019 * wy + 0.006 * cell);
+        let [_, _, _, water, low, high, broken, convective, ..] = self.air(cloud_lon, cloud_lat);
         if water <= 0. {
-            return 0.;
+            return (0., 0.);
         }
         // Keep small cells in the local flow. Only broad formations and
         // ribbons follow the turning of the large-scale front.
@@ -237,7 +247,15 @@ impl Scenario {
                 power(streak + 0.28 * patch + 0.18 * wx, 2.2),
                 0.68 * influence,
             );
-        EXTINCTION * limit * (low * low_factor + middle * mid_factor + high * high_factor)
+        let path = low * low_factor + middle * mid_factor + high * high_factor;
+        let depth = EXTINCTION * limit * path;
+        if !ALTITUDE || depth <= 0. {
+            return (depth, 0.);
+        }
+        let (_, [l, m, h]) = self.advect(cloud_lon, cloud_lat, atmosphere::sample_height_moments);
+        let scale = water.sqrt().sqrt().powi(3);
+        let altitude = scale * (l * low_factor + m * mid_factor + h * high_factor) / path;
+        (depth, altitude)
     }
 }
 

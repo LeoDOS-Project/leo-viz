@@ -646,7 +646,20 @@ magnitude. The map can reveal long corridors of moisture feeding storms.
 **Cloud optical depth** uses the cloud field behind the satellite visibility
 estimate. Larger values mean less direct light passes through. This mode
 replaces the white cloud overlay while preserving the cloud cover setting.
-Only optical depth includes fine procedural cloud detail. The other fields
+
+**Cloud altitude** shows the mean altitude of cloud above sea level in km.
+Each pressure level contributes in proportion to its optical depth, so a
+thick lower deck can outweigh thin cirrus above it. This is a mean through
+the cloud column. The base and top can be at different heights. Clear
+areas show dimmed terrain and the hover reading **Clear sky**. The map uses
+the same optical depth threshold as **Coverage**.
+
+With **Cloud cover** on, **Atmosphere → Clouds → Cloud shadows** projects
+shadows onto sunlit terrain in both views. Shadows default to on. They
+follow the Clock even when day/night shading is hidden. Heatmaps suppress
+shadows to preserve the colour scale. Turn shadows off to reduce GPU work.
+
+Both cloud heatmaps include fine procedural cloud detail. The other fields
 interpolate the 288 × 144 simulation grid, so individual showers are unresolved.
 For precipitation and vapour transport, the map and hover readings use a
 cubic B-spline over 4 × 4 neighbouring cells. This smooths grid edges and
@@ -713,6 +726,17 @@ procedural model for cloud structure below the grid scale. A dry column
 stays clear. Visible optical depth assumes effective particle radii of
 12 µm for droplets and 25 µm for ice. The display approximates diffuse
 reflection and adds finer detail at close zoom.
+
+Cloud altitudes use the hypsometric equation with the simulated layer
+temperatures and a fixed 1013.25 hPa sea-level reference. Heights below
+the grid's mean terrain are clipped to that terrain. The renderer groups
+the eight pressure levels into low (950–850 hPa), middle (750–550 hPa)
+and high (450–250 hPa) cloud. It traces towards the Sun through three
+spherical shells at the local mean altitude of each group. A missing
+group uses a representative height to look for clouds upsun. Optical
+depth along this path attenuates direct lighting while some ambient
+light remains. Shadows affect the terrain display only. They do not
+alter satellite image previews, visibility reports or the weather solver.
 
 Forward playback integrates continuously. Recent frames and seven six-hour
 checkpoints support rewinding. A jump outside the cache and replay range

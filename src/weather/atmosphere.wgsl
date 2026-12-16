@@ -16,7 +16,7 @@ fn sample_frame(p: vec2f, frame: i32, layer: i32) -> vec4f {
     let b = (a+1) % w;
     let j = (xy.y + frame*h)*w;
     let k = (min(xy.y+1, h-1) + frame*h)*w;
-    return mix(mix(frames[4*(j+a)+layer], frames[4*(j+b)+layer], f.x), mix(frames[4*(k+a)+layer], frames[4*(k+b)+layer], f.x), f.y);
+    return mix(mix(frames[5*(j+a)+layer], frames[5*(j+b)+layer], f.x), mix(frames[5*(k+a)+layer], frames[5*(k+b)+layer], f.x), f.y);
 }
 
 // Same nonnegative cubic B-spline as atmosphere::sample_water.
@@ -36,7 +36,7 @@ fn sample_water(p: vec2f, frame: i32) -> vec4f {
         let row = (clamp(start.y+j, 0, h-1) + frame*h)*w;
         for (var i = 0; i < 4; i++) {
             let col = (start.x+i+w) % w;
-            result += (wx[i]*wy[j])*frames[4*(row+col)+3];
+            result += (wx[i]*wy[j])*frames[5*(row+col)+3];
         }
     }
     return result;
@@ -81,6 +81,10 @@ fn interpolate(@builtin(global_invocation_id) id: vec3u) {
         diagnostics = mix(sample_water(p-t*d,0), sample_water(p+(1.0-t)*d,1),t);
     } else {
         diagnostics = mix(sample_frame(p-t*d,0,layer), sample_frame(p+(1.0-t)*d,1,layer),t);
+        if layer == 4 {
+            // Only cloud moves with the wind. Terrain stays Earth-fixed.
+            diagnostics.w = sample_frame(p,0,layer).w;
+        }
     }
     textureStore(field, vec2i(id.xy), 3, diagnostics);
 }

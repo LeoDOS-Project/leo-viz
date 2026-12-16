@@ -3061,6 +3061,7 @@ impl eframe::App for App {
                 gpu.generated_clouds = scenario;
                 gpu.heatmap = tab.settings.heatmap;
                 gpu.draw_clouds = show_clouds;
+                gpu.cloud_shadows = tab.settings.show_cloud_shadows;
             }
         }
 

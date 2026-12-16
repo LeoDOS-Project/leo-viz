@@ -444,6 +444,12 @@ impl ViewerState {
                         .on_hover_text("Synthetic weather driven by the Clock. This is not a forecast.")
                         .on_disabled_hover_text("Available for Earth only");
                         if has_earth && tab.settings.show_simulated_clouds {
+                            ui.add_enabled(
+                                !tab.settings.heatmap.enabled(),
+                                egui::Checkbox::new(&mut tab.settings.show_cloud_shadows, "Cloud shadows"),
+                            )
+                            .on_hover_text("Project cloud shadows onto sunlit terrain using the Clock.")
+                            .on_disabled_hover_text("Turn off the heatmap to see shadows on the terrain.");
                             cloud_report(ui, &tab.settings, &mut self.weather, active, self.start_timestamp);
                         }
                     });

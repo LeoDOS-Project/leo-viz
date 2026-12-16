@@ -236,6 +236,8 @@ fn weather_controls_leave_clock_and_pushbroom_settings_alone() {
     assert!(!initial.pushbroom.enabled);
 
     click_settings(&mut app, &ctx, "Cloud cover");
+    click_settings(&mut app, &ctx, "Cloud shadows");
+    assert!(!app.viewer.tabs[0].settings.show_cloud_shadows);
     click_settings(&mut app, &ctx, "Simulated wind");
     let labels = settings_frame(&mut app, &ctx, Vec::new());
     assert!(rect(&labels, "Wind").top() > rect(&labels, "Clouds").top());
@@ -276,6 +278,7 @@ fn atmosphere_heatmaps_have_units_and_are_independent_of_clouds_and_wind() {
         (Mode::Snow, "Water equivalent · mm/h"),
         (Mode::VapourTransport, "All levels · kg/(m·s)"),
         (Mode::OpticalDepth, "Vertical optical depth · τ"),
+        (Mode::CloudAltitude, "Mean altitude · km above sea level"),
     ] {
         app.viewer.tabs[0].settings.heatmap.mode = mode;
         let labels = settings_frame(&mut app, &ctx, vec![]);

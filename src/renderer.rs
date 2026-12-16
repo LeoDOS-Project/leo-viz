@@ -101,6 +101,7 @@ pub struct PlanetUniforms {
 pub struct GeneratedCloudUniforms {
     detail: [f32; 4],
     overlay: [f32; 4],
+    sun: [f32; 4],
     colors: [[f32; 4]; 5],
 }
 
@@ -602,6 +603,7 @@ pub struct GpuResources {
     pub generated_clouds: Option<Scenario>,
     pub heatmap: crate::weather::heatmap::Heatmap,
     pub draw_clouds: bool,
+    pub cloud_shadows: bool,
     atmosphere: AtmosphereGpu,
     pub night_texture: Option<wgpu::TextureView>,
     pub star_texture: Option<wgpu::TextureView>,
@@ -1182,6 +1184,7 @@ impl GpuResources {
             generated_clouds: None,
             heatmap: Default::default(),
             draw_clouds: true,
+            cloud_shadows: false,
             atmosphere: AtmosphereGpu::new(device),
             night_texture: None,
             star_texture: None,
@@ -1283,14 +1286,23 @@ impl GpuResources {
         &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        sun: [f32; 3],
     ) -> Option<GeneratedCloudUniforms> {
         let scenario = self.generated_clouds.as_ref()?;
-        self.atmosphere.prepare(queue, encoder, scenario, self.heatmap.diagnostic_layer());
+        let shadows = self.cloud_shadows && self.draw_clouds && !self.heatmap.enabled();
+        let layer = if shadows { 4 } else { self.heatmap.diagnostic_layer() };
+        self.atmosphere.prepare(queue, encoder, scenario, layer);
         let (ticks, _) = self.heatmap.scale();
         let colors = self.heatmap.colors();
         Some(GeneratedCloudUniforms {
             detail: scenario.detail,
-            overlay: [self.heatmap.channel() as f32, 0., 0., u8::from(self.draw_clouds) as f32],
+            sun: [sun[0], sun[1], sun[2], u8::from(shadows) as f32],
+            overlay: [
+                self.heatmap.channel() as f32,
+                crate::weather::CLOUD_THRESHOLD,
+                0.,
+                u8::from(self.draw_clouds) as f32,
+            ],
             colors: std::array::from_fn(|i| {
                 let [r, g, b] = colors[i].map(|v| f32::from(v) / 255.);
                 [r, g, b, ticks[i]]
@@ -2092,7 +2104,8 @@ impl CallbackTrait for PlanetPaintCallback {
         let gpu = res.get_mut::<GpuResources>().unwrap();
         let mut uniforms = self.uniforms;
         if uniforms.flags_c[3] > 0.5 {
-            if let Some(clouds) = gpu.generated_cloud_uniforms(queue, encoder) {
+            let [x, y, z, _] = uniforms.sun_dir_flat;
+            if let Some(clouds) = gpu.generated_cloud_uniforms(queue, encoder, [x, y, z]) {
                 uniforms.generated_clouds = clouds;
             } else {
                 uniforms.flags_c[3] = 0.0;
@@ -2443,7 +2456,7 @@ pub struct MapPaintCallback {
     pub projection: crate::projection::ProjectionKind,
     pub bounds: [f64; 4],
     pub detail: Option<DetailLayer>,
-    pub show_atmosphere: bool,
+    pub atmosphere_sun: Option<[f32; 3]>,
 }
 
 impl MapPaintCallback {
@@ -2452,14 +2465,14 @@ impl MapPaintCallback {
         projection: crate::projection::ProjectionKind,
         bounds: [f64; 4],
         detail: Option<DetailLayer>,
-        show_atmosphere: bool,
+        atmosphere_sun: Option<[f32; 3]>,
     ) -> Self {
         Self {
             view_id,
             projection,
             bounds,
             detail,
-            show_atmosphere,
+            atmosphere_sun,
         }
     }
 }
@@ -2481,8 +2494,8 @@ impl CallbackTrait for MapPaintCallback {
         gpu.map_bind_groups
             .retain(|_, slot| slot.texture_gen == generation);
         let mut uniforms = MapUniforms::new(self.projection, self.bounds, self.detail);
-        if self.show_atmosphere {
-            if let Some(clouds) = gpu.generated_cloud_uniforms(queue, encoder) {
+        if let Some(sun) = self.atmosphere_sun {
+            if let Some(clouds) = gpu.generated_cloud_uniforms(queue, encoder, sun) {
                 uniforms.origin[3] = 1.0;
                 uniforms.generated_clouds = clouds;
             }

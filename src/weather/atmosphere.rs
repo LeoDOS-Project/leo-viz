@@ -634,7 +634,7 @@ impl Run {
     }
 }
 
-// Four vec4s per grid point for interpolation and GPU upload.
+// Five vec4s per grid point for interpolation and GPU upload.
 // East and north velocity (m/s), height perturbation (m), liquid-equivalent optical water path
 // (kg/m²), low and high water paths, low cloud breakup and convective weight.
 // The third vector stores temperature (°C) and relative humidity (%) at 950 and 550 hPa.
@@ -643,7 +643,17 @@ impl Run {
 // the fourth root of liquid-equivalent optical water path and weight layer fractions by that
 // same root. This tapers the bank smoothly where it meets a dry cell,
 // without changing the mass in the solver. Decode in air and generated_clouds.wgsl.
-pub type Column = [f32; 16];
+// The fifth vector holds the low/middle/high optical first moments of
+// altitude, scaled like water path above, and stationary terrain height (km).
+pub type Column = [f32; 20];
+
+// Hypsometric thickness in km per kelvin of mean layer temperature.
+static THICKNESS: std::sync::LazyLock<[f32; N]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|j| {
+        let below = if j == 0 { 1013.25 } else { PRESSURE[j - 1] };
+        (0.287 / GRAVITY) * (below / PRESSURE[j]).ln()
+    })
+});
 pub type Field = Arc<Vec<Column>>;
 
 fn column(cells: &[Cell], i: usize, r: Row) -> Column {
@@ -657,6 +667,11 @@ fn column(cells: &[Cell], i: usize, r: Row) -> Column {
     let mut water = 0.;
     let mut low = 0.;
     let mut high = 0.;
+    let mut height_moment = [0.; 3];
+    let terrain = elevation(i) * 0.001;
+    let mut altitude = 0.;
+    let mut below = c.layers[0].temperature;
+    let thickness = &*THICKNESS;
     for (j, (layer, pressure)) in c.layers.iter().zip(PRESSURE).enumerate() {
         humidity[j] = layer.vapour / saturation(layer.temperature, pressure);
         deficit = deficit.min(1. - humidity[j]);
@@ -666,11 +681,20 @@ fn column(cells: &[Cell], i: usize, r: Row) -> Column {
         vapour += moisture;
         vapour_moment += moisture * LEVEL[j];
         let mass = layer.optical_water() * 10000. / GRAVITY;
-        if j < 2 {
+        altitude += thickness[j] * (273.15 + 0.5 * (below + layer.temperature));
+        below = layer.temperature;
+        // Pressure levels can intersect mountains. Keep their condensate
+        // at ground level for display without changing optical depth.
+        let band = if j < 2 {
             low += mass;
+            0
         } else if j >= 5 {
             high += mass;
-        }
+            2
+        } else {
+            1
+        };
+        height_moment[band] += mass * altitude.max(terrain);
         water += mass;
         moment += mass * LEVEL[j];
     }
@@ -704,6 +728,10 @@ fn column(cells: &[Cell], i: usize, r: Row) -> Column {
         snow,
         c.east * vapour + du * vapour_moment,
         c.north * vapour + dv * vapour_moment,
+        height_moment[0] * layer_weight,
+        height_moment[1] * layer_weight,
+        height_moment[2] * layer_weight,
+        terrain,
     ]
 }
 
@@ -800,6 +828,11 @@ pub fn sample(field: &Field, x: f32, y: f32) -> [f32; 12] {
     std::array::from_fn(|j| s.sample(s.indices.map(|i| field[i][j])))
 }
 
+pub fn sample_height_moments(field: &Field, x: f32, y: f32) -> [f32; 3] {
+    let s = Stencil::at(x, y);
+    std::array::from_fn(|j| s.sample(s.indices.map(|i| field[i][16 + j])))
+}
+
 // Rain and snow are cell averages. A cubic B-spline gives a continuous
 // gradient across cells and keeps each component within its local range.
 // Keep the signed transport components separate until after interpolation.
@@ -824,7 +857,7 @@ pub fn sample_water(field: &Field, x: f32, y: f32) -> [f32; 4] {
         let row = (y0 + j as i32).clamp(0, HEIGHT as i32 - 1) as usize * WIDTH;
         for (i, u) in wx.into_iter().enumerate() {
             let col = (x0 + i as i32).rem_euclid(WIDTH as i32) as usize;
-            let water = &field[row + col][12..];
+            let water = &field[row + col][12..16];
             for (value, sample) in result.iter_mut().zip(water) {
                 *value += (u * v) * sample;
             }
@@ -916,6 +949,31 @@ mod tests {
     }
 
     #[test]
+    fn cloud_heights_follow_pressure_temperature_and_terrain() {
+        let mut cells = vec![Cell::default(); CELLS];
+        let sea = RELIEF.iter().position(|&z| z == 0).unwrap();
+        let peak = RELIEF.iter().enumerate().max_by_key(|(_, z)| *z).unwrap().0;
+        let mut altitude = |i: usize, k: usize, temperature: f32, band: usize| {
+            let c = &mut cells[i];
+            c.layers.fill(Layer {
+                temperature,
+                ..Layer::default()
+            });
+            c.layers[k].liquid = 0.0001;
+            let col = column(&cells, i, Row::new(i / WIDTH, 0.));
+            col[16 + band] / col[3]
+        };
+        // Isothermal columns have a closed-form height at each pressure.
+        for (k, band) in [(0, 0), (3, 1), (7, 2)] {
+            let z = altitude(sea, k, 0., band);
+            let expected = 0.287 * 273.15 / GRAVITY * (1013.25 / PRESSURE[k]).ln();
+            assert!((z - expected).abs() < 1e-4);
+            assert!(altitude(sea, k, 10., band) > z);
+        }
+        assert!((altitude(peak, 0, 0., 0) - elevation(peak) * 0.001).abs() < 1e-4);
+    }
+
+    #[test]
     fn surface_rates_and_vapour_transport_use_the_slab_mass() {
         let mut cells = vec![Cell::default(); CELLS];
         let r = Row::new(0, 0.);
@@ -931,7 +989,7 @@ mod tests {
         assert!((air[15] - 4. * 10. / GRAVITY).abs() < 1e-5);
         // Equal moist layers flowing in opposite directions cancel.
         cells[0].layers[N - 1].vapour = 0.001;
-        assert_eq!(&column(&cells, 0, r)[14..], &[0., 0.]);
+        assert_eq!(&column(&cells, 0, r)[14..16], &[0., 0.]);
     }
 
     #[test]

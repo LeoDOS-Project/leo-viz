@@ -4279,6 +4279,39 @@ impl ViewerState {
         });
         let show_atmosphere = active_earth
             && (settings.show_simulated_clouds || settings.heatmap.enabled());
+        let sun_dir = {
+            let day_of_year = continuous_day_of_year(self.start_timestamp, time);
+            // When sun-fixed camera is active, zero out the seasonal
+            // declination so the Sun traces the equator. This is
+            // unphysical (the Sun really moves on the ecliptic ±23.45°)
+            // but pedagogically necessary: SSO only locks RA, so with
+            // real declination the terminator would wobble ±23° over
+            // a year relative to the SSO plane. Flattening the Sun to
+            // the equator gives a clean demonstration where SSO stays
+            // exactly on the terminator forever.
+            let decl_rad: f64 = if sun_fixed_camera {
+                0.0
+            } else {
+                let declination = SOLAR_DECLINATION_MAX
+                    * ((360.0 / DAYS_PER_YEAR) * (day_of_year + 10.0))
+                        .to_radians()
+                        .cos();
+                declination.to_radians()
+            };
+            let sun_ra =
+                ((day_of_year - 80.0) * 360.0 / DAYS_PER_YEAR).to_radians();
+            let sun_inertial = Vector3::new(
+                decl_rad.cos() * sun_ra.cos(),
+                decl_rad.sin(),
+                -decl_rad.cos() * sun_ra.sin(),
+            );
+            let sun_shader = body_y_rotation.transpose() * sun_inertial;
+            [
+                sun_shader.x as f32,
+                sun_shader.y as f32,
+                sun_shader.z as f32,
+            ]
+        };
         let show_clouds = settings.show_clouds && !show_atmosphere;
         let measure_clouds = active_earth && settings.show_simulated_clouds
             && pushbroom_settings.enabled
@@ -4475,39 +4508,6 @@ impl ViewerState {
                             moon_camera_distance_km,
                             tle_monochrome,
                             show_ground_tracks,
-                        };
-                        let sun_dir = {
-                            let day_of_year = continuous_day_of_year(self.start_timestamp, time);
-                            // When sun-fixed camera is active, zero out the seasonal
-                            // declination so the Sun traces the equator. This is
-                            // unphysical (the Sun really moves on the ecliptic ±23.45°)
-                            // but pedagogically necessary: SSO only locks RA, so with
-                            // real declination the terminator would wobble ±23° over
-                            // a year relative to the SSO plane. Flattening the Sun to
-                            // the equator gives a clean demonstration where SSO stays
-                            // exactly on the terminator forever.
-                            let decl_rad: f64 = if sun_fixed_camera {
-                                0.0
-                            } else {
-                                let declination = SOLAR_DECLINATION_MAX
-                                    * ((360.0 / DAYS_PER_YEAR) * (day_of_year + 10.0))
-                                        .to_radians()
-                                        .cos();
-                                declination.to_radians()
-                            };
-                            let sun_ra =
-                                ((day_of_year - 80.0) * 360.0 / DAYS_PER_YEAR).to_radians();
-                            let sun_inertial = Vector3::new(
-                                decl_rad.cos() * sun_ra.cos(),
-                                decl_rad.sin(),
-                                -decl_rad.cos() * sun_ra.sin(),
-                            );
-                            let sun_shader = body_y_rotation.transpose() * sun_inertial;
-                            [
-                                sun_shader.x as f32,
-                                sun_shader.y as f32,
-                                sun_shader.z as f32,
-                            ]
                         };
                         let device_layers_ref: &[DeviceLayer] = if show_devices {
                             &planet.device_layers
@@ -4909,7 +4909,7 @@ impl ViewerState {
                             gpu_available,
                             planet_projection,
                             detail_bounds,
-                            show_atmosphere,
+                            show_atmosphere.then_some(sun_dir),
                             &if celestial_body == CelestialBody::Earth {
                                 self.aoi_generator.overlays()
                             } else {

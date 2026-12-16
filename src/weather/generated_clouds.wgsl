@@ -1,6 +1,7 @@
 struct GeneratedClouds {
     detail: vec4f,
     overlay: vec4f,
+    sun: vec4f,
     colors: array<vec4f, 5>,
 };
 
@@ -58,8 +59,15 @@ fn cloud_peaks(n: f32) -> f32 {
     return v*v*v*v / 1.9;
 }
 
-@diagnostic(off, derivative_uniformity)
-fn generated_optical_depth(lat_lon: vec2f) -> f32 {
+struct CloudSample {
+    bands: vec3f, // low, middle, high optical depths
+    depth: f32,
+    altitude: f32,
+};
+
+// Band 3 requests the full column. A shadow ray needs just one band at
+// each intersection and can skip the fine structure of dry layers.
+fn generated_cloud(lat_lon: vec2f, pixel: f32, band: u32) -> CloudSample {
     let uv = vec2f(0.5+lat_lon.y/6.283185307, 0.5-lat_lon.x/3.141592654);
     let air = textureSampleLevel(t_weather, samp_r, uv, 0, 0.0);
     let s = sin(lat_lon.y);
@@ -67,8 +75,7 @@ fn generated_optical_depth(lat_lon: vec2f) -> f32 {
     let y = sin(lat_lon.x);
     let r = cos(lat_lon.x);
     let p = vec3f(r*c,y,r*s);
-    let pixel = max(length(dpdx(p)),length(dpdy(p)));
-    if air.w <= 0.0 { return 0.0; }
+    if air.w <= 0.0 { return CloudSample(); }
     let wind = vec3f(-s*air.x-y*c*air.y, r*air.y, c*air.x-y*s*air.y);
     let d = u.generated_clouds.detail;
     let original_a = normalize(p-wind*(d.w*d.x));
@@ -81,11 +88,14 @@ fn generated_optical_depth(lat_lon: vec2f) -> f32 {
     let shifted = uv + vec2f((0.021*wx+0.009*billow)/6.283185307, -r*(0.019*wy+0.006*cell)/3.141592654);
     // Reconstruct water paths after the last stage of interpolation.
     let root = textureSampleLevel(t_weather,samp_r,shifted,0,0.0).w;
-    if root <= 0.0 { return 0.0; }
+    if root <= 0.0 { return CloudSample(); }
     let scale = root*root*root;
     let water = root*scale;
     let local_water = air.w*air.w*air.w*air.w;
     let layers = textureSampleLevel(t_weather,samp_r,shifted,1,0.0)*vec4f(scale,scale,1.0,1.0);
+    let middle = max(water-layers.x-layers.y,0.0);
+    let amounts = vec3f(layers.x,middle,layers.y);
+    if band < 3u && amounts[band] < 0.000001 { return CloudSample(); }
     let grain = transported(original_a,original_b,blend,460.0);
     var fine = 0.16*transported(original_a,original_b,blend,970.0) + 0.10*transported(original_a,original_b,blend,2100.0);
     // Only the display adds turbulence below the shared footprint scale.
@@ -112,12 +122,53 @@ fn generated_optical_depth(lat_lon: vec2f) -> f32 {
     let low_factor = mix(mix(cloud_sheet(deck,1.4),cloud_peaks(cumulus),layers.z),cloud_peaks(cells),breakup);
     let plume = 1.14*clusters+0.10*cell+0.27*edge;
     let veil = streak+0.19*wy+0.20*cell+0.60*edge;
-    let middle = max(water-layers.x-layers.y,0.0);
     let mid_factor = mix(cloud_sheet(veil,1.50),cloud_peaks(plume),layers.w);
     let high_factor = mix(cloud_sheet(veil,2.4),cloud_sheet(1.14*clusters+0.12*billow+0.21*edge,1.75),layers.w);
     let limit = min(2.0*local_water/(local_water+water+0.0001),1.25)
         *mix(1.0,cloud_sheet(streak+0.28*clusters+0.18*wx,2.2),0.68*flow.w);
-    return 125.0*limit*(layers.x*low_factor+middle*mid_factor+layers.y*high_factor);
+    let factors = vec3f(low_factor,mid_factor,high_factor);
+    let paths = amounts*factors;
+    let path = paths.x+paths.y+paths.z;
+    var altitude = 0.0;
+    if u.generated_clouds.overlay.x == 11.0 && path > 0.0 {
+        let moments = textureSampleLevel(t_weather,samp_r,shifted,3,0.0).xyz;
+        altitude = scale*dot(moments,factors)/path;
+    }
+    return CloudSample(125.0*limit*paths,125.0*limit*path,altitude);
+}
+
+// Trace from the ground towards the Sun through three concentric cloud
+// shells. The stable quadratic form also works at low solar elevations.
+fn cloud_shadow(lat_lon: vec2f, normal: vec3f, pixel: f32) -> f32 {
+    let sun = u.generated_clouds.sun.xyz;
+    let mu = dot(normal,sun);
+    if mu <= 0.0 { return 1.0; }
+    let uv = vec2f(0.5+lat_lon.y/6.283185307, 0.5-lat_lon.x/3.141592654);
+    let root = textureSampleLevel(t_weather,samp_r,uv,0,0.0).w;
+    let layers = textureSampleLevel(t_weather,samp_r,uv,1,0.0).xy;
+    let moments = textureSampleLevel(t_weather,samp_r,uv,3,0.0);
+    // Estimate each band's local centroid. A clear column can still be in
+    // shadow, so use representative heights when a local band is absent.
+    let weights = vec3f(layers.x, max(0.0,root-layers.x-layers.y), layers.y);
+    let heights = select(vec3f(1.0,3.8,8.0),moments.xyz/max(weights,vec3f(0.0001)),weights>vec3f(0.0001));
+    let radius = 6371.0+moments.w;
+    let rise = clamp(heights-moments.w,vec3f(0.0),vec3f(14.0));
+    var depth = 0.0;
+    // Visit the wettest band first. Below 0.1% direct transmission the
+    // remaining layers cannot change a displayed channel by even one level.
+    let first = select(select(0u,1u,weights.y>weights.x),2u,weights.z>max(weights.x,weights.y));
+    for (var j = 0u; j < 3u; j++) {
+        let i = (first+j)%3u;
+        let dr2 = rise[i]*(2.0*radius+rise[i]);
+        let along = radius*mu;
+        let distance = dr2/(sqrt(along*along+dr2)+along);
+        let hit = radius*normal+distance*sun;
+        let ll = vec2f(atan2(hit.y,length(hit.xz)),atan2(-hit.z,hit.x));
+        depth += generated_cloud(ll,pixel,i).bands[i];
+        if depth > 7.0*mu { break; }
+    }
+    // Preserve ambient illumination, fading the direct component at dusk.
+    return 1.0-0.58*smoothstep(0.0,0.22,mu)*(1.0-exp(-depth/mu));
 }
 
 fn apply_generated_clouds(terrain: vec3f, tau: f32, light: f32) -> vec3f {
@@ -130,7 +181,11 @@ fn apply_generated_clouds(terrain: vec3f, tau: f32, light: f32) -> vec3f {
 
 // Both projections sample the same Earth-fixed field. Keep a little
 // terrain contrast for orientation, including when night shading is on.
+@diagnostic(off, derivative_uniformity)
 fn draw_atmosphere(terrain: vec3f, lat_lon: vec2f, light: f32) -> vec3f {
+    let r = cos(lat_lon.x);
+    let normal = vec3f(r*cos(lat_lon.y),sin(lat_lon.x),-r*sin(lat_lon.y));
+    let pixel = max(length(dpdx(normal)),length(dpdy(normal)));
     let settings = u.generated_clouds.overlay;
     let channel = u32(settings.x);
     var color = terrain;
@@ -146,7 +201,12 @@ fn draw_atmosphere(terrain: vec3f, lat_lon: vec2f, light: f32) -> vec3f {
                 if channel == 8u { value = water.y; }
                 if channel == 9u { value = length(water.zw); }
             }
-            case 10u: { value = generated_optical_depth(lat_lon); }
+            case 10u: { value = generated_cloud(lat_lon,pixel,3u).depth; }
+            case 11u: {
+                let cloud = generated_cloud(lat_lon,pixel,3u);
+                if cloud.depth < settings.y { return terrain*0.52; }
+                value = cloud.altitude;
+            }
             default: { value = textureSampleLevel(t_weather, samp_r, uv, 3, 0.0)[channel-1u]; }
         }
         // Each stop pairs an RGB colour with the corresponding legend value.
@@ -158,9 +218,12 @@ fn draw_atmosphere(terrain: vec3f, lat_lon: vec2f, light: f32) -> vec3f {
         let ramp = mix(a.rgb, b.rgb, clamp((value-a.w)/(b.w-a.w), 0.0, 1.0));
         color = mix(terrain, ramp, 0.82);
     }
-    // A white layer over the optical-depth colours would hide the measurement.
-    if settings.w > 0.5 && channel != 10u {
-        let cloudy = apply_generated_clouds(color, generated_optical_depth(lat_lon), light);
+    // Cloud diagnostic maps already show the cloud field.
+    if settings.w > 0.5 && channel < 10u {
+        if u.generated_clouds.sun.w > 0.5 {
+            color *= cloud_shadow(lat_lon,normal,pixel);
+        }
+        let cloudy = apply_generated_clouds(color, generated_cloud(lat_lon,pixel,3u).depth, light);
         // Keep precipitation visible even under the densest storm clouds.
         let precipitation = channel >= 6u && channel <= 8u;
         color = select(cloudy, mix(color, cloudy, 0.2), precipitation);

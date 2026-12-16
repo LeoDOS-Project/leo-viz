@@ -13,6 +13,7 @@ pub(crate) enum Mode {
     Snow,
     VapourTransport,
     OpticalDepth,
+    CloudAltitude,
 }
 
 impl Mode {
@@ -27,6 +28,7 @@ impl Mode {
             Self::Snow => "Snow",
             Self::VapourTransport => "Vapour transport",
             Self::OpticalDepth => "Cloud optical depth",
+            Self::CloudAltitude => "Cloud altitude",
         }
     }
 }
@@ -46,10 +48,12 @@ impl Probe {
     pub fn reading(&self, lon: f64, lat: f64) -> String {
         let map = self.heatmap;
         let mode = map.mode;
-        let value = map.value(&self.scenario, lon, lat);
+        let Some(value) = map.value(&self.scenario, lon, lat) else {
+            return "Clear sky".into();
+        };
         let precision = match mode {
             Mode::VapourTransport => 0,
-            Mode::Temperature | Mode::Humidity | Mode::Wind => 1,
+            Mode::Temperature | Mode::Humidity | Mode::Wind | Mode::CloudAltitude => 1,
             _ => 2,
         };
         let unit = map.scale().1;
@@ -63,12 +67,20 @@ impl Probe {
 }
 
 impl Heatmap {
-    pub(crate) fn value(self, scenario: &super::generated::Scenario, lon: f64, lat: f64) -> f32 {
+    pub(crate) fn value(
+        self,
+        scenario: &super::generated::Scenario,
+        lon: f64,
+        lat: f64,
+    ) -> Option<f32> {
+        if self.mode == Mode::CloudAltitude {
+            return scenario.cloud_altitude(lon, lat);
+        }
         if self.mode == Mode::OpticalDepth {
-            return scenario.optical_depth(lon, lat);
+            return Some(scenario.optical_depth(lon, lat));
         }
         let (lon, lat) = (lon.to_radians() as f32, lat.to_radians() as f32);
-        match self.mode {
+        Some(match self.mode {
             Mode::Temperature => scenario.air(lon, lat)[if self.upper { 10 } else { 8 }],
             Mode::Humidity => scenario.air(lon, lat)[if self.upper { 11 } else { 9 }],
             Mode::Wind => {
@@ -85,8 +97,8 @@ impl Heatmap {
                 let [_, _, east, north] = scenario.water(lon, lat);
                 east.hypot(north)
             }
-            Mode::Off | Mode::OpticalDepth => unreachable!(),
-        }
+            Mode::Off | Mode::OpticalDepth | Mode::CloudAltitude => unreachable!(),
+        })
     }
 
     pub fn enabled(self) -> bool {
@@ -97,6 +109,7 @@ impl Heatmap {
     pub fn diagnostic_layer(self) -> usize {
         match self.mode {
             Mode::Precipitation | Mode::Rain | Mode::Snow | Mode::VapourTransport => 3,
+            Mode::CloudAltitude => 4,
             _ => 2,
         }
     }
@@ -125,6 +138,7 @@ impl Heatmap {
             Mode::Snow => 8,
             Mode::VapourTransport => 9,
             Mode::OpticalDepth => 10,
+            Mode::CloudAltitude => 11,
         }
     }
 
@@ -139,6 +153,7 @@ impl Heatmap {
             Mode::Precipitation | Mode::Rain | Mode::Snow => ([0., 0.05, 0.2, 0.8, 3.], "mm/h"),
             Mode::VapourTransport => ([0., 150., 300., 500., 800.], "kg/(m·s)"),
             Mode::OpticalDepth => ([0., 0.3, 1., 5., 25.], ""),
+            Mode::CloudAltitude => ([0., 2., 4., 7., 11.], "km"),
             Mode::Off => ([0.; 5], ""),
         }
     }
@@ -194,6 +209,13 @@ impl Heatmap {
                 [255, 199, 98],
                 [219, 54, 91],
             ],
+            Mode::CloudAltitude => [
+                [30, 114, 191],
+                [48, 212, 218],
+                [252, 227, 119],
+                [250, 116, 77],
+                [207, 85, 206],
+            ],
             Mode::Off => [[0; 3]; 5],
         }
     }
@@ -215,6 +237,7 @@ impl Heatmap {
                         Mode::Snow,
                         Mode::VapourTransport,
                         Mode::OpticalDepth,
+                        Mode::CloudAltitude,
                     ] {
                         ui.selectable_value(&mut self.mode, mode, mode.label());
                     }
@@ -241,10 +264,14 @@ impl Heatmap {
                 Mode::Snow => "Water equivalent · mm/h",
                 Mode::VapourTransport => "All levels · kg/(m·s)",
                 Mode::OpticalDepth => "Vertical optical depth · τ",
+                Mode::CloudAltitude => "Mean altitude · km above sea level",
                 _ => "",
             };
             if !note.is_empty() {
-                ui.small(note);
+                let label = ui.small(note);
+                if self.mode == Mode::CloudAltitude {
+                    label.on_hover_text("Estimated mean altitude weighted by cloud optical depth. Clear areas show the terrain.");
+                }
             }
             self.legend(ui);
         });
@@ -304,10 +331,38 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn altitude_reports_clear_sky_and_the_height_of_a_single_cloud_band() {
+        let probe = |column| {
+            let field = Arc::new(vec![column; CELLS]);
+            Probe {
+                heatmap: Heatmap {
+                    mode: Mode::CloudAltitude,
+                    upper: false,
+                },
+                scenario: Scenario::from_fields(900., [field.clone(), field]),
+            }
+        };
+        assert_eq!(probe(Column::default()).reading(0., 0.), "Clear sky");
+        let mut wet = Column::default();
+        wet[3] = 0.5;
+        wet[5] = wet[3];
+        wet[18] = 8.5 * wet[5];
+        let high = probe(wet);
+        let mut cloudy = 0;
+        for lon in -180..180 {
+            if high.scenario.optical_depth(lon as f64, 0.) >= crate::weather::CLOUD_THRESHOLD {
+                assert_eq!(high.reading(lon as f64, 0.), "Cloud altitude 8.5 km");
+                cloudy += 1;
+            }
+        }
+        assert!(cloudy > 50);
+    }
+
+    #[test]
     fn hovering_reads_interpolated_values_beyond_the_colour_scale() {
         let dry = Arc::new(vec![Column::default(); CELLS]);
         let mut wet = Column::default();
-        wet[12..].copy_from_slice(&[8., 1., 600., 800.]);
+        wet[12..16].copy_from_slice(&[8., 1., 600., 800.]);
         let wet = Arc::new(vec![wet; CELLS]);
         let scenario = Scenario::from_fields(900., [dry, wet]);
         let mut probe = Probe {

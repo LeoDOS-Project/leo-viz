@@ -9,7 +9,7 @@ mod thermodynamics;
 pub(crate) mod wind;
 
 const COVERAGE_INTERVAL_SECONDS: f64 = 300.0;
-const CLOUD_THRESHOLD: f32 = 0.3;
+pub(crate) const CLOUD_THRESHOLD: f32 = 0.3;
 
 pub(crate) fn clock_seconds(start: chrono::DateTime<chrono::Utc>, elapsed: f64) -> f64 {
     start.timestamp() as f64 + f64::from(start.timestamp_subsec_nanos()) * 1.0e-9 + elapsed
