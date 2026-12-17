@@ -40,7 +40,7 @@ fn wind_controls(ui: &mut egui::Ui, settings: &mut crate::config::TabSettings, h
             has_earth,
             egui::Checkbox::new(&mut settings.show_wind, "Simulated wind"),
         )
-        .on_hover_text("Animate streaks to show the direction of the wind.")
+        .on_hover_text("Streaks follow the local wind and move faster in stronger winds.")
         .on_disabled_hover_text("Available for Earth only");
     });
 }

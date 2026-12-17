@@ -617,11 +617,14 @@ compute profiles remain editable.
 ## Atmosphere
 
 In the Earth view, turn on **Atmosphere → Clouds → Cloud cover**. The Clock
-controls the atmosphere. **Simulated wind** shows the local direction of
-transport, weighted towards the levels carrying cloud water. Streaks keep
-a length of nine screen points as you zoom. They move at an illustrative
-speed and stop when the Clock pauses. A small number move from crowded
-areas into gaps during playback.
+controls the atmosphere. **Simulated wind** follows the local wind,
+weighted towards the levels carrying cloud water. Streaks move at a speed
+proportional to the square root of the wind speed, so a streak at 20 m/s
+moves twice as fast as one at 5 m/s. Zooming in makes the existing streaks
+longer and thicker without adding more. At 4× zoom their length doubles,
+up to a maximum length of 45 screen points. During playback, streaks that
+reach winds below 0.1 m/s restart elsewhere to avoid piling up in calm
+areas. They stop when the Clock pauses.
 
 **Atmosphere → Heatmap** colors the globe or flat map. Hover over the
 surface to read the simulated value, including values above the legend
@@ -733,10 +736,13 @@ the grid's mean terrain are clipped to that terrain. The renderer groups
 the eight pressure levels into low (950–850 hPa), middle (750–550 hPa)
 and high (450–250 hPa) cloud. It traces towards the Sun through three
 spherical shells at the local mean altitude of each group. A missing
-group uses a representative height to look for clouds upsun. Optical
-depth along this path attenuates direct lighting while some ambient
-light remains. Shadows affect the terrain display only. They do not
-alter satellite image previews, visibility reports or the weather solver.
+group uses a representative height to look for clouds upsun. The renderer
+reuses broad cloud patterns along the ray and samples local detail at each
+height. It filters shadow detail according to the ground area of a pixel
+and the Sun’s apparent diameter. It estimates the diffuse light that remains
+in shadow from the Sun’s elevation and the surrounding cloud water. Shadows
+affect the terrain display only. They do not alter satellite image previews,
+visibility reports or the weather solver.
 
 Forward playback integrates continuously. Recent frames and seven six-hour
 checkpoints support rewinding. A jump outside the cache and replay range

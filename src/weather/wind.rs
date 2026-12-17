@@ -7,11 +7,19 @@ use egui_plot::{PlotBounds, PlotGeometry, PlotItem, PlotItemBase, PlotPoint, Plo
 use nalgebra::Vector3;
 use std::ops::RangeInclusive;
 
+const MAX_TRACERS: usize = 8_500;
+const CALM_MPS: f64 = 0.1;
 const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653;
 const SEGMENTS: usize = 3;
 const STREAK_LENGTH: f32 = 9.0; // logical screen points
 const STREAK_ALPHA: [u8; SEGMENTS + 1] = [8, 60, 115, 193];
 const TRACER_RADIANS_PER_SECOND: f64 = 0.079;
+const REFERENCE_WIND_MPS: f64 = 6.6; // Approximate median cloud transport speed.
+
+fn tracer_speed_scale(speed_mps: f64) -> f64 {
+    // Keep weak winds visible while preserving speed differences in storms.
+    (speed_mps / REFERENCE_WIND_MPS).sqrt()
+}
 
 #[derive(Clone, Default)]
 struct Tracers {
@@ -20,6 +28,7 @@ struct Tracers {
     distance_since_balance: f64,
     cursor: usize,
     generation: usize,
+    next_seed: usize,
 }
 
 impl Tracers {
@@ -95,13 +104,30 @@ impl Tracers {
         for index in self.points.len()..count {
             // Every prefix covers the sphere, so resizing the view adds
             // tracers without moving the existing ones.
-            let area = (0.5 + index as f64 * 0.754_877_666_246_692_7).fract();
-            let y = 2.0 * area - 1.0;
-            let c = (1.0 - y * y).sqrt();
-            let (sl, cl) = (index as f64 * GOLDEN_ANGLE).sin_cos();
-            self.points.push(Vector3::new(c * cl, y, -c * sl));
+            self.points.push(seed_point(index));
         }
     }
+}
+
+fn seed_point(index: usize) -> Vector3<f64> {
+    let area = (0.5 + index as f64 * 0.754_877_666_246_692_7).fract();
+    let y = 2.0 * area - 1.0;
+    let c = (1.0 - y * y).sqrt();
+    let (sl, cl) = (index as f64 * GOLDEN_ANGLE).sin_cos();
+    Vector3::new(c * cl, y, -c * sl)
+}
+
+// Converging winds can trap several streaks at a single calm point.
+// Reuse those slots elsewhere without adding tracers or moving paused ones.
+fn recycle_calm(point: &mut Vector3<f64>, speed: f64, travel: f64, next_seed: &mut usize) -> bool {
+    if speed >= CALM_MPS {
+        return false;
+    }
+    if travel > 0.0 {
+        *point = seed_point(MAX_TRACERS + *next_seed);
+        *next_seed = (*next_seed + 1) % 1_000_003;
+    }
+    true
 }
 
 fn wind_tangent(point: Vector3<f64>, scenario: &Scenario) -> Vector3<f64> {
@@ -119,14 +145,14 @@ fn along_surface(point: Vector3<f64>, direction: Vector3<f64>, angle: f64) -> Ve
     c * point + s * direction
 }
 
-fn add_streak_segment(mesh: &mut Mesh, a: Pos2, b: Pos2, colors: [Color32; 2]) {
+fn add_streak_segment(mesh: &mut Mesh, a: Pos2, b: Pos2, half_width: f32, colors: [Color32; 2]) {
     let d = b - a;
     if d.length_sq() < 0.025 {
         return;
     }
     // Two transparent rails give each streak a soft edge without adding a
     // separate stroked shape (or dark halo) for every segment.
-    let offset = egui::vec2(-d.y, d.x).normalized() * 0.95;
+    let offset = egui::vec2(-d.y, d.x).normalized() * half_width;
     let first = mesh.vertices.len() as u32;
     for (point, color) in [(a, colors[0]), (b, colors[1])] {
         mesh.colored_vertex(point + offset, Color32::TRANSPARENT);
@@ -183,7 +209,22 @@ impl PlotItem for Overlay {
             }
         }
         .min(1.4);
-        let count = ((clip.width() * clip.height() / 105.0) as usize).clamp(4_200, 8_500);
+        // Zoom changes the size of the existing streaks, never their population.
+        let frame = transform.frame();
+        let (world_width, world_height) = match &self.scene {
+            Scene::Globe { radius, .. } => (2.0 * radius, 2.0 * radius),
+            Scene::Map(kind) => {
+                let (west, east) = kind.instance().x_range();
+                let (south, north) = kind.instance().y_range();
+                (east - west, north - south)
+            }
+        };
+        let zoom = (pixels_per_unit * world_width / f64::from(frame.width()))
+            .max(transform.dpos_dvalue_y().abs() * world_height / f64::from(frame.height()));
+        let scale = zoom.sqrt().clamp(1.0, 5.0) as f32;
+        let length = STREAK_LENGTH * scale;
+        let half_width = 0.95 * scale.sqrt();
+        let count = ((frame.area() / 105.0) as usize).clamp(4_200, MAX_TRACERS);
         tracers.populate(count);
         tracers.redistribute(count, travel * travel_scale);
         let mut mesh = Mesh::default();
@@ -192,7 +233,7 @@ impl PlotItem for Overlay {
         for point in &mut tracers.points[..count] {
             let tangent = wind_tangent(*point, &self.clock.scenario);
             let speed = tangent.norm();
-            if speed <= 1e-6 {
+            if recycle_calm(point, speed, travel, &mut tracers.next_seed) {
                 continue;
             }
             let direction = tangent / speed;
@@ -202,14 +243,11 @@ impl PlotItem for Overlay {
             } else {
                 travel_scale
             };
-            // Continue from the preceding rendered position. Near calm air,
-            // taper the travel to avoid jumping when the direction reverses.
-            let angle = travel * motion_scale * (speed / 2.0).min(1.0);
+            let angle = travel * motion_scale * tracer_speed_scale(speed);
             let current = along_surface(*point, direction, angle);
             let tangent = direction * angle.cos() - *point * angle.sin();
             *point = current;
-            // Only project the heading. A fixed angular length would vary with
-            // zoom, map distortion and foreshortening near the globe's limb.
+            // Project the heading separately to avoid foreshortening near the limb.
             let (head, dx, dy) = match &self.scene {
                 Scene::Globe {
                     rotation,
@@ -251,13 +289,13 @@ impl PlotItem for Overlay {
                 (dx * transform.dpos_dvalue_x()) as f32,
                 (dy * transform.dpos_dvalue_y()) as f32,
             );
-            if !clip.expand(STREAK_LENGTH).contains(head)
+            if !clip.expand(length).contains(head)
                 || !heading.is_finite()
                 || heading.length_sq() == 0.0
             {
                 continue;
             }
-            let tail = head - heading.normalized() * STREAK_LENGTH;
+            let tail = head - heading.normalized() * length;
             if self.scene.inverse(transform, tail).is_none() {
                 continue;
             }
@@ -268,6 +306,7 @@ impl PlotItem for Overlay {
                     &mut mesh,
                     a,
                     a + step,
+                    half_width,
                     [colors[segment], colors[segment + 1]],
                 );
             }
@@ -334,6 +373,27 @@ mod tests {
     }
 
     #[test]
+    fn calm_tracers_separate_only_during_playback() {
+        let mut points = [Vector3::x(); 2];
+        let mut seed = 0;
+        assert!(recycle_calm(&mut points[0], 0., 0., &mut seed));
+        assert!(!recycle_calm(&mut points[1], 0.5, 0.001, &mut seed));
+        assert_eq!(points, [Vector3::x(); 2]);
+        for p in &mut points {
+            assert!(recycle_calm(p, 0.01, 0.001, &mut seed));
+            assert_ne!(*p, Vector3::x());
+        }
+        assert_ne!(points[0], points[1]);
+    }
+
+    #[test]
+    fn tracer_motion_scales_with_the_square_root_of_local_wind_speed() {
+        assert_eq!(tracer_speed_scale(0.0), 0.0);
+        assert_eq!(tracer_speed_scale(REFERENCE_WIND_MPS), 1.0);
+        assert!((tracer_speed_scale(20.0) - 2.0 * tracer_speed_scale(5.0)).abs() < 1e-12);
+    }
+
+    #[test]
     fn tracer_animation_uses_display_time_and_respects_pause() {
         let mut tracers = Tracers::default();
         let step = 0.05 * TRACER_RADIANS_PER_SECOND;
@@ -355,7 +415,7 @@ mod tests {
             |ui| {
                 let now = Scenario::new(0.);
                 let later = Scenario::new(3600.);
-                let strokes = |scene, bounds, scenario: &Scenario| {
+                let strokes = |scene, bounds, scenario: &Scenario, scale: f32| {
                     let mut shapes = Vec::new();
                     let transform = PlotTransform::new(frame, bounds, [false; 2]);
                     Overlay::new(
@@ -375,7 +435,9 @@ mod tests {
                         .all(|vertices| STREAK_ALPHA[1..].contains(&vertices[4].color.a())));
                     for trail in mesh.vertices.chunks_exact(6 * SEGMENTS) {
                         let length = trail[1].pos.distance(trail[6 * SEGMENTS - 2].pos);
-                        assert!((length - STREAK_LENGTH).abs() < 0.001, "{length}");
+                        assert!((length - STREAK_LENGTH * scale).abs() < 0.001, "{length}");
+                        let width = trail[0].pos.distance(trail[2].pos);
+                        assert!((width - 1.9 * scale.sqrt()).abs() < 0.001, "{width}");
                     }
                     mesh.vertices
                         .chunks_exact(6)
@@ -384,25 +446,29 @@ mod tests {
                 };
                 let scene = Scene::Map(ProjectionKind::Equirectangular);
                 let bounds = PlotBounds::from_min_max([-180.0, -90.0], [180.0, 90.0]);
-                let first = strokes(scene.clone(), bounds, &now);
-                let zoom = PlotBounds::from_min_max([-20., -10.], [20., 10.]);
-                assert!(!strokes(scene.clone(), zoom, &now).is_empty());
+                let first = strokes(scene.clone(), bounds, &now, 1.);
+                let zoom = PlotBounds::from_min_max([-45., -22.5], [45., 22.5]);
+                let close = strokes(scene.clone(), zoom, &now, 2.);
+                assert!(!close.is_empty() && close.len() < first.len() / 4);
+                assert_eq!(first, strokes(scene.clone(), bounds, &now, 1.));
                 assert!(first.len() > 8_000);
                 assert!(first.iter().all(|[a, b]| (a.x - b.x).abs() < 60.0));
-                assert_ne!(first, strokes(scene, bounds, &later));
+                assert_ne!(first, strokes(scene, bounds, &later, 1.));
 
                 let scene = Scene::Globe {
                     rotation: Matrix3::identity(),
                     radius: 1.0,
                     polar_scale: 1.0,
                 };
-                let zoom = PlotBounds::from_min_max([-0.2, -0.1], [0.2, 0.1]);
-                assert!(!strokes(scene.clone(), zoom, &now).is_empty());
+                let zoom = PlotBounds::from_min_max([-0.5, -0.25], [0.5, 0.25]);
+                let close = strokes(scene.clone(), zoom, &now, 2.);
                 let globe = strokes(
                     scene,
                     PlotBounds::from_min_max([-2.0, -1.0], [2.0, 1.0]),
                     &now,
+                    1.,
                 );
+                assert!(!close.is_empty() && close.len() < globe.len() / 4);
                 assert!(!globe.is_empty() && globe.len() < first.len());
                 assert!(globe
                     .iter()

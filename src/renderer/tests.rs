@@ -300,12 +300,15 @@ fn gpu_cloud_shadows_follow_the_sun_on_map_and_globe() {
             image::save_buffer(path, pixels, SIZE, SIZE, image::ColorType::Rgba8).unwrap();
         }
     };
-    let mut draw = |shadows: bool, lon: f32| {
+    let set_shadows = |harness: &mut Harness, enabled| {
         harness
             .resources
             .get_mut::<GpuResources>()
             .unwrap()
-            .cloud_shadows = shadows;
+            .cloud_shadows = enabled;
+    };
+    let mut draw = |shadows: bool, lon: f32| {
+        set_shadows(&mut harness, shadows);
         map.atmosphere_sun = Some(direction(lon));
         harness.render(std::slice::from_ref(&map), &[0])
     };
@@ -326,6 +329,44 @@ fn gpu_cloud_shadows_follow_the_sun_on_map_and_globe() {
     save("region-east", &east);
     save("region-west", &west);
 
+    // Compare the green channel with and without shadows, so terrain
+    // and cloud texture do not count as one-pixel shadow speckles.
+    let check_shadows = |plain: &[u8], shaded: &[u8]| {
+        let loss = |x, y| pixel(plain, x, y)[1].saturating_sub(pixel(shaded, x, y)[1]);
+        let mut visible = 0;
+        let mut dots = 0;
+        for y in 1..SIZE - 1 {
+            for x in 1..SIZE - 1 {
+                let center = loss(x, y);
+                if center > 10 {
+                    visible += 1;
+                    let neighbors = [
+                        loss(x - 1, y),
+                        loss(x + 1, y),
+                        loss(x, y - 1),
+                        loss(x, y + 1),
+                    ];
+                    if neighbors.iter().all(|&n| center.saturating_sub(n) >= 8) {
+                        dots += 1;
+                    }
+                }
+            }
+        }
+        assert!(visible > 10_000, "{visible} shaded pixels");
+        assert!(dots < 200, "{dots} isolated dark pixels");
+    };
+
+    // The same area at roughly 2 km per pixel, between close and globe views.
+    let mut wide = map_callback(MAP_PROJECTIONS[0], [-64.375, -44.375, -10.625, 9.375], None);
+    wide.atmosphere_sun = Some(direction(15.));
+    let clear = harness.render(std::slice::from_ref(&wide), &[0]);
+    set_shadows(&mut harness, true);
+    let shaded = harness.render(std::slice::from_ref(&wide), &[0]);
+    set_shadows(&mut harness, false);
+    check_shadows(&clear, &shaded);
+    save("wide-off", &clear);
+    save("wide-on", &shaded);
+
     let rotation = lat_lon_to_matrix(0., -54.375_f64.to_radians());
     let mut globe = callback("shadows", &rotation, &bounds(3, 0, 0, 8, 8));
     globe.has_detail = false;
@@ -333,23 +374,15 @@ fn gpu_cloud_shadows_follow_the_sun_on_map_and_globe() {
     globe.uniforms.flags_c[3] = 1.;
     globe.uniforms.sun_dir_flat[..3].copy_from_slice(&direction(15.));
     let plain = harness.render(std::slice::from_ref(&globe), &[0]);
-    harness
-        .resources
-        .get_mut::<GpuResources>()
-        .unwrap()
-        .cloud_shadows = true;
+    set_shadows(&mut harness, true);
     let shaded = harness.render(std::slice::from_ref(&globe), &[0]);
-    assert!(shaded != plain);
+    check_shadows(&plain, &shaded);
     save("globe-off", &plain);
     save("globe-on", &shaded);
     // Optional local timing includes the synchronous RGBA readback.
     if std::env::var_os("LEO_VIZ_SHADOW_TIMING").is_some() {
         for shadows in [false, true, true, false] {
-            harness
-                .resources
-                .get_mut::<GpuResources>()
-                .unwrap()
-                .cloud_shadows = shadows;
+            set_shadows(&mut harness, shadows);
             map.atmosphere_sun = Some(direction(15.));
             for region in [true, false] {
                 let mut times = Vec::new();
@@ -366,6 +399,47 @@ fn gpu_cloud_shadows_follow_the_sun_on_map_and_globe() {
                 eprintln!("shadows {shadows} region {region} median {:?}", times[10]);
             }
         }
+    }
+    set_shadows(&mut harness, true);
+    // One simulated day per second at 60 Hz. Include atmosphere updates,
+    // rendering and synchronous readback, but exclude the initial cold start.
+    if std::env::var_os("LEO_VIZ_SHADOW_PLAYBACK").is_some() {
+        let start = 1_797_217_955.0;
+        let mut weather = crate::weather::Weather::default();
+        let ctx = egui::Context::default();
+        let init = std::time::Instant::now();
+        while weather.scenario(&ctx, start).is_none() {
+            assert!(init.elapsed().as_secs() < 60);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let clock = std::time::Instant::now();
+        let mut times = Vec::new();
+        let mut missing = 0;
+        for frame in 0..180 {
+            let deadline = clock + std::time::Duration::from_secs_f64(frame as f64 / 60.);
+            std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+            let now = std::time::Instant::now();
+            let time = start + frame as f64 * 1440.;
+            let Some(scenario) = weather.scenario(&ctx, time) else {
+                missing += 1;
+                continue;
+            };
+            harness
+                .resources
+                .get_mut::<GpuResources>()
+                .unwrap()
+                .generated_clouds = Some(scenario);
+            globe.uniforms.sun_dir_flat[..3].copy_from_slice(&direction(15. - frame as f32 * 6.));
+            let _ = harness.render(std::slice::from_ref(&globe), &[0]);
+            times.push(now.elapsed());
+        }
+        assert!(!times.is_empty());
+        times.sort();
+        eprintln!(
+            "globe playback median {:?}, p95 {:?}, {missing} missing frames",
+            times[times.len() / 2],
+            times[times.len() * 95 / 100]
+        );
     }
 }
 
